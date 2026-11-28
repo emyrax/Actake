@@ -2207,10 +2207,11 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
       let payoutTxSignature: string | null = null;
       let payoutSolscanUrl: string | null = null;
       let payoutExplorerUrl: string | null = null;
+      const escrowDisbursementStatus = await getServerEscrowDisbursementStatus();
       let payoutStatus:
         | 'disbursed'
         | 'claim_verified_escrow_unconfigured'
-        | 'escrow_insufficient_funds' = getServerEscrowDisbursementStatus().configured
+        | 'escrow_insufficient_funds' = escrowDisbursementStatus.configured
         ? 'disbursed'
         : 'claim_verified_escrow_unconfigured';
       let payoutDetail: string | undefined;
@@ -3538,16 +3539,16 @@ Return ONLY valid JSON matching the schema.`,
               : '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
           );
           const ataProgramId = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
-          const [vaultPda] = PublicKey.findProgramAddressSync(
-            [Buffer.from('geodrop_vault'), huntPda.toBuffer()],
+          const [vaultPda] = await PublicKey.findProgramAddress(
+            [Buffer.from('geodrop_vault'), huntPda.toBytes()],
             programId
           );
-          const [claimReceiptPda] = PublicKey.findProgramAddressSync(
-            [Buffer.from('geodrop_claim'), huntPda.toBuffer(), hunterKey.toBuffer()],
+          const [claimReceiptPda] = await PublicKey.findProgramAddress(
+            [Buffer.from('geodrop_claim'), huntPda.toBytes(), hunterKey.toBytes()],
             programId
           );
-          const [hunterAta] = PublicKey.findProgramAddressSync(
-            [hunterKey.toBuffer(), tokenProgramId.toBuffer(), mintPk.toBuffer()],
+          const [hunterAta] = await PublicKey.findProgramAddress(
+            [hunterKey.toBytes(), tokenProgramId.toBytes(), mintPk.toBytes()],
             ataProgramId
           );
           const claimDisc = crypto
@@ -4531,12 +4532,18 @@ export const apiApp = createApiApp();
 
 async function startServer() {
   const app = apiApp;
+  const httpServer = http.createServer(app);
+  attachHuntPresenceWebSocket(httpServer);
 
   if (!isProduction) {
     const viteModuleName = 'vite';
     const { createServer: createViteServer } = await import(viteModuleName);
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        ...(process.env.DISABLE_HMR === 'true' ? { hmr: false } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -4547,9 +4554,6 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
-
-  const httpServer = http.createServer(app);
-  attachHuntPresenceWebSocket(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(

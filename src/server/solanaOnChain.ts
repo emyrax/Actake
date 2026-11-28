@@ -268,7 +268,7 @@ export function markClaimSlotConsumed(
  * Parses server-only `ACTAKE_ESCROW_SECRET_KEY` (JSON 64-byte array, Base58 secret key, or 64-char hex seed).
  * Strictly server-side; never exposed to clients or logged.
  */
-function parseEscrowSecretKeypair(): Keypair | null {
+async function parseEscrowSecretKeypair(): Promise<Keypair | null> {
   const raw = process.env.ACTAKE_ESCROW_SECRET_KEY?.trim();
   if (!raw) return null;
 
@@ -277,26 +277,26 @@ function parseEscrowSecretKeypair(): Keypair | null {
     if (raw.startsWith('[')) {
       const arr = JSON.parse(raw) as unknown;
       if (Array.isArray(arr) && arr.length === 64) {
-        return Keypair.fromSecretKey(Uint8Array.from(arr.map((n) => Number(n) & 0xff)));
+        return await Keypair.fromSecretKey(Uint8Array.from(arr.map((n) => Number(n) & 0xff)));
       }
       if (Array.isArray(arr) && arr.length === 32) {
-        return Keypair.fromSeed(Uint8Array.from(arr.map((n) => Number(n) & 0xff)));
+        return await Keypair.fromSeed(Uint8Array.from(arr.map((n) => Number(n) & 0xff)));
       }
     }
 
     // 2. 64-char hex 32-byte seed
     if (/^[0-9a-fA-F]{64}$/.test(raw)) {
       const seed = Buffer.from(raw, 'hex');
-      return Keypair.fromSeed(new Uint8Array(seed));
+      return await Keypair.fromSeed(new Uint8Array(seed));
     }
 
     // 3. Base58 64-byte secret key (or 32-byte seed)
     const decoded = bs58.decode(raw);
     if (decoded.length === 64) {
-      return Keypair.fromSecretKey(decoded);
+      return await Keypair.fromSecretKey(decoded);
     }
     if (decoded.length === 32) {
-      return Keypair.fromSeed(decoded);
+      return await Keypair.fromSeed(decoded);
     }
   } catch {
     return null;
@@ -305,11 +305,11 @@ function parseEscrowSecretKeypair(): Keypair | null {
   return null;
 }
 
-export function getServerEscrowDisbursementStatus(): {
+export async function getServerEscrowDisbursementStatus(): Promise<{
   configured: boolean;
   escrowSignerPubkey: string | null;
-} {
-  const kp = parseEscrowSecretKeypair();
+}> {
+  const kp = await parseEscrowSecretKeypair();
   return {
     configured: Boolean(kp),
     escrowSignerPubkey: kp ? kp.publicKey.toBase58() : null,
@@ -416,7 +416,7 @@ export async function disburseEscrowRewardOnChain(params: {
   claimTxSignature: string;
   solPriceUsd?: number;
 }): Promise<EscrowDisbursementResult> {
-  const escrowKeypair = parseEscrowSecretKeypair();
+  const escrowKeypair = await parseEscrowSecretKeypair();
   if (!escrowKeypair) {
     return {
       configured: false,
