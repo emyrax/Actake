@@ -8,7 +8,7 @@
 </h1>
  <h1> core integrations easy link to integration: </h1>
  
- <h3><a href="https://github.com/emyrax/Actake/blob/main/src/solana/pollarBridge.ts">pollar Bridge</a> | ><a href="https://github.com/emyrax/Actake/blob/main/src/context/ActakePollarProvider.tsx">Actake Pollar Provider</a> | <a href="https://github.com/emyrax/Actake/tree/main/supabase">supabese</a>  </h3>
+ <h3><a href="https://github.com/emyrax/Actake/blob/main/src/solana/pollarBridge.ts">pollar Bridge</a> | <a href="https://github.com/emyrax/Actake/blob/main/src/context/ActakePollarProvider.tsx">Actake Pollar Provider</a> | <a href="https://github.com/emyrax/Actake/tree/main/supabase">supabese</a> | <a href="https://github.com/emyrax/Actake/tree/main/src/solana">solana</a> | <a href="https://github.com/emyrax/Actake/tree/main/src/solana">solana</a>  </h3>
   
 
   
