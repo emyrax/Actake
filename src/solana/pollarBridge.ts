@@ -113,6 +113,14 @@ export function createActakePollarClient(): PollarClient | null {
   try {
     solanaAdapters = solanaWalletStandardAdapters({
       groupLabel: 'Solana Wallet',
+    }).map((adapter) => {
+      const rawSignSolanaTx = adapter.signSolanaTransaction?.bind(adapter);
+      if (rawSignSolanaTx) {
+        adapter.signSolanaTransaction = async (transaction: Uint8Array) => {
+          return rawSignSolanaTx(transaction, 'solana:devnet');
+        };
+      }
+      return adapter;
     });
   } catch (err) {
     console.warn('Solana Wallet Standard discovery for Pollar skipped:', err);
@@ -121,6 +129,7 @@ export function createActakePollarClient(): PollarClient | null {
   const client = new PollarClient({
     apiKey,
     baseUrl,
+    stellarNetwork: 'testnet',
     walletAdapters: solanaAdapters,
     deviceLabel: 'Actake Web App',
     retry: { attempts: 1, baseDelayMs: 1200 },
@@ -380,7 +389,8 @@ export function buildPollarDirectPaymentParams(params: {
       mint: params.mint || TOKEN_CONFIGS.USDC.mint,
     };
   }
-  const lamports = Math.max(5_000, Math.round(params.lamports || 0));
+  // Enforce rent-exempt minimum (~0.0009 SOL) so fresh 0-SOL escrow wallets never fail rent checks
+  const lamports = Math.max(900_000, Math.round(params.lamports || 0));
   return {
     chain: 'SOLANA',
     destination: params.destination,

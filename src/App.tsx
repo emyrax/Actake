@@ -775,7 +775,13 @@ export default function App() {
       skipBalanceCheck: wallet.connectionKind === 'pollar' && !pollar.solanaBalances.loaded && solBalance === null,
     });
 
-    if (wallet.connectionKind === 'pollar') {
+    // External Solana wallets connected via Pollar (e.g. Solflare, Phantom) sign directly on
+    // Solana Devnet via Wallet Standard (`chain: 'solana:devnet'`) so they use our verified Devnet
+    // blockhash & Memo receipt and never hit Pollar's Mainnet network mismatch.
+    const usePollarCustodialPayment =
+      wallet.connectionKind === 'pollar' && wallet.pollarCustody !== 'external';
+
+    if (usePollarCustodialPayment) {
       if (!pollar.configured) {
         throw new Error(
           'Pollar API key (VITE_POLLAR_API_KEY) is not configured for this deployment.'
@@ -910,9 +916,25 @@ export default function App() {
         deriveEscrowPoolPda(wallet.publicKey, params.category.id),
       ]);
 
+      let runtimeEscrow = treasuryConfig?.escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET;
+      let runtimeTreasury = treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET;
+      if (!runtimeEscrow) {
+        try {
+          const resp = await fetch('/api/treasury/summary');
+          if (resp.ok) {
+            const fresh = (await resp.json()) as TreasurySummaryReport;
+            setTreasurySummary(fresh);
+            runtimeEscrow = fresh.config?.escrowWallet || runtimeEscrow;
+            runtimeTreasury = fresh.config?.treasuryWallet || runtimeTreasury;
+          }
+        } catch {
+          // fall through to validation check below
+        }
+      }
+
       const depositTarget = resolveStakeDepositDestination({
         poolPda: escrowPda,
-        runtimeEscrowWallet: treasuryConfig?.escrowWallet,
+        runtimeEscrowWallet: runtimeEscrow,
       });
 
       if (!depositTarget.safeForRealTokens) {
@@ -928,7 +950,7 @@ export default function App() {
         usdAmount: params.amount,
         escrowPda,
         escrowWallet: depositTarget.destination,
-        treasuryWallet: treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET,
+        treasuryWallet: runtimeTreasury,
         recentBlockhash,
         metadata: {
           categoryId: params.category.id,
@@ -1737,9 +1759,25 @@ export default function App() {
       deriveEscrowPoolPda(wallet.publicKey, `geodrop-${Date.now()}`),
     ]);
 
+    let runtimeEscrow = treasuryConfig?.escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET;
+    let runtimeTreasury = treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET;
+    if (!runtimeEscrow) {
+      try {
+        const resp = await fetch('/api/treasury/summary');
+        if (resp.ok) {
+          const fresh = (await resp.json()) as TreasurySummaryReport;
+          setTreasurySummary(fresh);
+          runtimeEscrow = fresh.config?.escrowWallet || runtimeEscrow;
+          runtimeTreasury = fresh.config?.treasuryWallet || runtimeTreasury;
+        }
+      } catch {
+        // fall through to validation check below
+      }
+    }
+
     const depositTarget = resolveStakeDepositDestination({
       poolPda: escrowPda,
-      runtimeEscrowWallet: treasuryConfig?.escrowWallet,
+      runtimeEscrowWallet: runtimeEscrow,
     });
 
     if (!depositTarget.safeForRealTokens) {
@@ -1755,7 +1793,7 @@ export default function App() {
       usdAmount: params.totalPoolAmount,
       escrowPda,
       escrowWallet: depositTarget.destination,
-      treasuryWallet: treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET,
+      treasuryWallet: runtimeTreasury,
       recentBlockhash,
       metadata: {
         kind: 'geodrop_hunt',

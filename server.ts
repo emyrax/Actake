@@ -3538,46 +3538,99 @@ Return ONLY valid JSON matching the schema.`,
               ? process.env.VITE_SKR_MINT?.trim() || 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3'
               : '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
           );
-          const ataProgramId = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
-          const [vaultPda] = await PublicKey.findProgramAddress(
-            [Buffer.from('geodrop_vault'), huntPda.toBytes()],
-            programId
-          );
-          const [claimReceiptPda] = await PublicKey.findProgramAddress(
-            [Buffer.from('geodrop_claim'), huntPda.toBytes(), hunterKey.toBytes()],
-            programId
-          );
-          const [hunterAta] = await PublicKey.findProgramAddress(
-            [hunterKey.toBytes(), tokenProgramId.toBytes(), mintPk.toBytes()],
-            ataProgramId
-          );
-          const claimDisc = crypto
-            .createHash('sha256')
-            .update('global:claim_token_geodrop')
-            .digest()
-            .subarray(0, 8);
-          const claimData = Buffer.concat([claimDisc, expiryBuf]);
-          const sysvarIx = new PublicKey('Sysvar1nstructions1111111111111111111111111');
 
-          tx.add(
-            new TransactionInstruction({
-              programId,
-              keys: [
-                { pubkey: hunterKey, isSigner: true, isWritable: true },
-                { pubkey: huntPda, isSigner: false, isWritable: true },
-                { pubkey: mintPk, isSigner: false, isWritable: false },
-                { pubkey: vaultPda, isSigner: false, isWritable: true },
-                { pubkey: hunterAta, isSigner: false, isWritable: true },
-                { pubkey: claimReceiptPda, isSigner: false, isWritable: true },
-                { pubkey: sysvarIx, isSigner: false, isWritable: false },
-                { pubkey: tokenProgramId, isSigner: false, isWritable: false },
-                { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-              ],
-              data: claimData,
-            })
-          );
+          // Pre-flight check on Devnet RPC: only append Anchor `claim_token_geodrop` CPI when
+          // `huntPda` is a genuinely initialized GeoDropHunt account owned by `programId` AND
+          // `mintPk` exists on-chain. Hunts funded directly to ACTAKE_ESCROW_WALLET use Ed25519
+          // + Memo verification paired with server-side escrow disbursement in /confirm-claim.
+          const rpcUrl = process.env.SOLANA_RPC_URL?.trim() || 'https://api.devnet.solana.com';
+          const [huntAccResp, mintAccResp] = await Promise.all([
+            fetch(rpcUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'getAccountInfo',
+                params: [huntPda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }],
+              }),
+            }).then((r) => r.json() as Promise<{ result?: { value?: { owner?: string } | null } }>),
+            fetch(rpcUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'getAccountInfo',
+                params: [mintPk.toBase58(), { encoding: 'base64', commitment: 'confirmed' }],
+              }),
+            }).then((r) => r.json() as Promise<{ result?: { value?: { owner?: string } | null } }>),
+          ]);
+
+          const isInitializedAnchorHunt =
+            huntAccResp?.result?.value?.owner === programId.toBase58() &&
+            mintAccResp?.result?.value?.owner === tokenProgramId.toBase58();
+
+          if (isInitializedAnchorHunt) {
+            const ataProgramId = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+            const [vaultPda] = await PublicKey.findProgramAddress(
+              [Buffer.from('geodrop_vault'), huntPda.toBytes()],
+              programId
+            );
+            const [claimReceiptPda] = await PublicKey.findProgramAddress(
+              [Buffer.from('geodrop_claim'), huntPda.toBytes(), hunterKey.toBytes()],
+              programId
+            );
+            const [hunterAta] = await PublicKey.findProgramAddress(
+              [hunterKey.toBytes(), tokenProgramId.toBytes(), mintPk.toBytes()],
+              ataProgramId
+            );
+
+            // Note: Ed25519Program must stay immediately before claim_token_geodrop (idx - 1),
+            // so prepend CreateIdempotent at index 0 (shifting Ed25519 to index 1 and claim to index 2).
+            tx.instructions.unshift(
+              new TransactionInstruction({
+                programId: ataProgramId,
+                keys: [
+                  { pubkey: hunterKey, isSigner: true, isWritable: true },
+                  { pubkey: hunterAta, isSigner: false, isWritable: true },
+                  { pubkey: hunterKey, isSigner: false, isWritable: false },
+                  { pubkey: mintPk, isSigner: false, isWritable: false },
+                  { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+                  { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+                ],
+                data: Buffer.from([1]),
+              })
+            );
+
+            const claimDisc = crypto
+              .createHash('sha256')
+              .update('global:claim_token_geodrop')
+              .digest()
+              .subarray(0, 8);
+            const claimData = Buffer.concat([claimDisc, expiryBuf]);
+            const sysvarIx = new PublicKey('Sysvar1nstructions1111111111111111111111111');
+
+            tx.add(
+              new TransactionInstruction({
+                programId,
+                keys: [
+                  { pubkey: hunterKey, isSigner: true, isWritable: true },
+                  { pubkey: huntPda, isSigner: false, isWritable: true },
+                  { pubkey: mintPk, isSigner: false, isWritable: false },
+                  { pubkey: vaultPda, isSigner: false, isWritable: true },
+                  { pubkey: hunterAta, isSigner: false, isWritable: true },
+                  { pubkey: claimReceiptPda, isSigner: false, isWritable: true },
+                  { pubkey: sysvarIx, isSigner: false, isWritable: false },
+                  { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+                  { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+                ],
+                data: claimData,
+              })
+            );
+          }
         } catch {
-          // Fall back to verifiable Memo receipt if huntEscrowPubkey is not a PDA yet
+          // Fall back to verifiable Ed25519 + Memo receipt if huntEscrowPubkey is not an initialized Anchor PDA
         }
       }
 

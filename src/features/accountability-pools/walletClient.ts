@@ -17,8 +17,10 @@ import {
   createAssociatedTokenAccountIdempotentInstruction,
   createSplTransferCheckedInstruction,
   deriveAssociatedTokenAddress,
+  fetchDevnetAccountInfo,
   fetchDevnetTelemetry,
   fetchLatestDevnetBlockhash,
+  fetchSplTokenBalance,
   getTokenProgramIdForToken,
   resolveDirectTransferPlan,
   sha256Bytes,
@@ -262,6 +264,75 @@ async function appendEscrowStakeTransferInstructions(params: {
 }
 
 /**
+ * Verifies whether the deployed Anchor program can safely execute `create_challenge_pool`
+ * (+ optional `join_pool_and_stake`) on Devnet for this mint & user balance.
+ * Prevents "Invalid account / AccountNotInitialized" when e.g. SKR mint does not exist on Devnet
+ * or the creator only holds Devnet SOL (no SPL token ATA).
+ */
+async function canExecuteAnchorPoolCreate(params: {
+  mintKey: PublicKey;
+  tokenProgramId: PublicKey;
+  creatorPubkey: string;
+  stakeAmount: number;
+  autoJoinCreator: boolean;
+}): Promise<boolean> {
+  if (!IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED) return false;
+  const mintInfo = await fetchDevnetAccountInfo(params.mintKey.toBase58());
+  if (!mintInfo.exists || mintInfo.owner !== params.tokenProgramId.toBase58()) {
+    return false;
+  }
+  if (params.autoJoinCreator) {
+    const balance = await fetchSplTokenBalance(params.creatorPubkey, params.mintKey.toBase58());
+    if (balance < params.stakeAmount) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that an existing ChallengePool PDA (and optional Participant PDA) is actually
+ * initialized and owned by `ACTAKE_ESCROW_PROGRAM_ID` on Solana Devnet before building Anchor CPIs.
+ */
+async function isAnchorPoolInitializedOnChain(params: {
+  poolPda: PublicKey;
+  participantPda?: PublicKey | null;
+  requireParticipant?: boolean;
+  mintKey?: PublicKey;
+  tokenProgramId?: PublicKey;
+  userPubkeyForBalance?: string;
+  minTokenBalance?: number;
+}): Promise<boolean> {
+  if (!IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED) return false;
+  const poolInfo = await fetchDevnetAccountInfo(params.poolPda.toBase58());
+  if (!poolInfo.exists || poolInfo.owner !== ACTAKE_ESCROW_PROGRAM_ID) {
+    return false;
+  }
+  if (params.requireParticipant && params.participantPda) {
+    const partInfo = await fetchDevnetAccountInfo(params.participantPda.toBase58());
+    if (!partInfo.exists || partInfo.owner !== ACTAKE_ESCROW_PROGRAM_ID) {
+      return false;
+    }
+  }
+  if (params.mintKey && params.tokenProgramId) {
+    const mintInfo = await fetchDevnetAccountInfo(params.mintKey.toBase58());
+    if (!mintInfo.exists || mintInfo.owner !== params.tokenProgramId.toBase58()) {
+      return false;
+    }
+    if (params.userPubkeyForBalance && typeof params.minTokenBalance === 'number') {
+      const bal = await fetchSplTokenBalance(
+        params.userPubkeyForBalance,
+        params.mintKey.toBase58()
+      );
+      if (bal < params.minTokenBalance) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Executes `create_challenge_pool` via Anchor CPI when deployed, OR transfers the creator's
  * real Devnet SPL USDC / SOL stake into escrow alongside a verifiable Memo carrying ChallengePool parameters.
  */
@@ -299,7 +370,13 @@ export async function executeCreateChallengePoolTx(params: {
     feePayer: creatorKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const useAnchorCpi = await canExecuteAnchorPoolCreate({
+    mintKey,
+    tokenProgramId,
+    creatorPubkey: params.wallet.publicKey,
+    stakeAmount: params.stakeAmount,
+    autoJoinCreator: params.autoJoinCreator !== false,
+  });
 
   if (useAnchorCpi) {
     const treasuryStr =
@@ -447,10 +524,16 @@ export async function executeJoinPoolAndStakeTx(params: {
     feePayer: userKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const tokenProgramId = getTokenProgramIdForToken(params.tokenSymbol);
+  const useAnchorCpi = await isAnchorPoolInitializedOnChain({
+    poolPda,
+    mintKey,
+    tokenProgramId,
+    userPubkeyForBalance: params.wallet.publicKey,
+    minTokenBalance: params.stakeAmount,
+  });
 
   if (useAnchorCpi && participantPda) {
-    const tokenProgramId = getTokenProgramIdForToken(params.tokenSymbol);
     const userAta = await deriveAssociatedTokenAddress(userKey, mintKey, tokenProgramId);
     const disc = await anchorDiscriminator('join_pool_and_stake');
     const hasDelegate = Boolean(params.sessionDelegatePubkey);
@@ -541,7 +624,11 @@ export async function executeSubmitDailyCheckinTx(params: {
     feePayer: userKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const useAnchorCpi = await isAnchorPoolInitializedOnChain({
+    poolPda,
+    participantPda,
+    requireParticipant: true,
+  });
 
   if (useAnchorCpi && participantPda) {
     // 50 bytes: disc[8] + day_index(u16 LE)[2] + metric_achieved(u64 LE)[8] + proof_hash[32]
@@ -609,7 +696,11 @@ export async function executeMarkQuitterSlashedTx(params: {
     feePayer: crankCallerKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const useAnchorCpi = await isAnchorPoolInitializedOnChain({
+    poolPda,
+    participantPda,
+    requireParticipant: true,
+  });
 
   if (useAnchorCpi && participantPda) {
     // 10 bytes: disc[8] + day_index(u16 LE)[2]
@@ -680,7 +771,13 @@ export async function executeSlashSoloChallengeDayTx(params: {
     feePayer: callerKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const useAnchorCpi = await isAnchorPoolInitializedOnChain({
+    poolPda,
+    participantPda,
+    requireParticipant: true,
+    mintKey,
+    tokenProgramId,
+  });
 
   if (useAnchorCpi && participantPda) {
     const treasuryStr =
@@ -691,6 +788,24 @@ export async function executeSlashSoloChallengeDayTx(params: {
       deriveAssociatedTokenAddress(treasuryKey, mintKey, tokenProgramId),
       deriveAssociatedTokenAddress(ownerKey, mintKey, tokenProgramId),
     ]);
+    tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(
+        callerKey,
+        treasuryAta,
+        treasuryKey,
+        mintKey,
+        tokenProgramId
+      )
+    );
+    tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(
+        callerKey,
+        ownerAta,
+        ownerKey,
+        mintKey,
+        tokenProgramId
+      )
+    );
 
     const disc = await anchorDiscriminator('slash_solo_challenge_day');
     const data = new Uint8Array(10);
@@ -763,7 +878,13 @@ export async function executeSettleAndClaimTx(params: {
     feePayer: userKey,
     recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
   });
-  const useAnchorCpi = IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED;
+  const useAnchorCpi = await isAnchorPoolInitializedOnChain({
+    poolPda,
+    participantPda,
+    requireParticipant: true,
+    mintKey,
+    tokenProgramId,
+  });
 
   if (useAnchorCpi && participantPda) {
     const userAta = await deriveAssociatedTokenAddress(userKey, mintKey, tokenProgramId);

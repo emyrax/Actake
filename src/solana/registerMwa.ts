@@ -20,7 +20,7 @@ export function ensureMwaRegistered(): boolean {
         uri: window.location.origin,
         icon: 'assets/aistudio/image-removebg-preview__1__38d6ac67.png',
       },
-      chains: ['solana:devnet', 'solana:mainnet'],
+      chains: ['solana:devnet'],
     });
     mwaRegistered = true;
     return true;

@@ -19,9 +19,10 @@ const SESSION_STORAGE_KEY = 'actake_wallet_session_v1';
 const LOCAL_VAULT_SEED_KEY = 'actake_browser_vault_seed_v2';
 
 type StandardWallet = ReturnType<ReturnType<typeof getWallets>['get']>[number];
+type StandardWalletAccount = StandardWallet['accounts'][number];
 
 interface StandardConnectFeature {
-  connect: () => Promise<{ accounts: readonly { address: string; publicKey: Uint8Array }[] }>;
+  connect: () => Promise<{ accounts: readonly StandardWalletAccount[] }>;
 }
 
 interface SolanaSignMessageFeature {
@@ -43,7 +44,9 @@ interface SolanaSignAndSendFeature {
 }
 
 let activeStandardWallet: StandardWallet | null = null;
-let activeStandardAccount: { address: string; publicKey: Uint8Array } | null = null;
+let activeStandardAccount: StandardWalletAccount | null = null;
+
+const TARGET_SOLANA_CHAIN = 'solana:devnet' as const;
 
 export function detectPlatformCompatibility(): PlatformCompatibility {
   if (typeof navigator === 'undefined') {
@@ -191,7 +194,10 @@ export function loadPersistedWalletSession(): WalletSession | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WalletSession;
     if (parsed?.publicKey && parsed?.authToken) {
-      return parsed;
+      return {
+        ...parsed,
+        chain: TARGET_SOLANA_CHAIN,
+      };
     }
     return null;
   } catch {
@@ -200,7 +206,13 @@ export function loadPersistedWalletSession(): WalletSession | null {
 }
 
 export function saveWalletSession(session: WalletSession): void {
-  localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+  localStorage.setItem(
+    SESSION_STORAGE_KEY,
+    JSON.stringify({
+      ...session,
+      chain: TARGET_SOLANA_CHAIN,
+    })
+  );
 }
 
 export function clearWalletSession(): void {
@@ -233,7 +245,7 @@ export async function connectWalletWithSiws(optionId?: string): Promise<WalletSe
       }
 
       const { accounts } = await connectFeature.connect();
-      const account = accounts[0];
+      const account = accounts[0] ?? wallet.accounts[0];
       if (!account) {
         throw new Error(`No Solana account returned from ${wallet.name}.`);
       }
@@ -320,13 +332,14 @@ export interface SignedActakeTxResult {
 
 /**
  * Restores the live Wallet Standard / MWA wallet handle after a page reload
- * when a persisted WalletSession is loaded from localStorage.
+ * when a persisted WalletSession is loaded from localStorage (including external
+ * wallets connected via Pollar such as Solflare or Phantom).
  */
 async function rehydrateStandardWallet(
   session: WalletSession
 ): Promise<{
   wallet: StandardWallet;
-  account: { address: string; publicKey: Uint8Array };
+  account: StandardWalletAccount;
 } | null> {
   ensureMwaRegistered();
 
@@ -339,9 +352,27 @@ async function rehydrateStandardWallet(
   }
 
   const registered = getWallets().get();
+  const providerHint = (session.pollarProvider || '')
+    .replace(/^solana:/i, '')
+    .trim()
+    .toLowerCase();
+  const walletNameHint = (session.walletName || '')
+    .replace(/^pollar\s*[·(]\s*/i, '')
+    .replace(/\)$/, '')
+    .trim()
+    .toLowerCase();
+
   const matchedWallet =
+    // First prefer any already-connected Wallet Standard wallet holding the exact session pubkey
+    registered.find((w) => w.accounts.some((a) => a.address === session.publicKey)) ||
     registered.find((w) => w.name === session.walletName) ||
     registered.find((w) => w.name.toLowerCase() === session.walletName.toLowerCase()) ||
+    (providerHint
+      ? registered.find((w) => w.name.toLowerCase() === providerHint || w.name.toLowerCase().includes(providerHint))
+      : undefined) ||
+    (walletNameHint
+      ? registered.find((w) => w.name.toLowerCase() === walletNameHint || w.name.toLowerCase().includes(walletNameHint))
+      : undefined) ||
     (session.connectionKind === 'mwa'
       ? registered.find((w) => /mobile wallet adapter/i.test(w.name))
       : undefined);
@@ -351,15 +382,13 @@ async function rehydrateStandardWallet(
   }
 
   // First check already-connected accounts exposed by the Wallet Standard adapter
+  // IMPORTANT: preserve the native WalletAccount reference (with `chains` and `features`) so
+  // Solflare/Phantom recognize the account and honor `chain: 'solana:devnet'`.
   const existingAccount = matchedWallet.accounts.find((a) => a.address === session.publicKey);
   if (existingAccount) {
-    const accountObj = {
-      address: existingAccount.address,
-      publicKey: new Uint8Array(existingAccount.publicKey),
-    };
     activeStandardWallet = matchedWallet;
-    activeStandardAccount = accountObj;
-    return { wallet: matchedWallet, account: accountObj };
+    activeStandardAccount = existingAccount;
+    return { wallet: matchedWallet, account: existingAccount };
   }
 
   // Otherwise reconnect cleanly via standard:connect
@@ -372,18 +401,18 @@ async function rehydrateStandardWallet(
 
   const { accounts } = await connectFeature.connect();
   const reconnected =
-    accounts.find((a) => a.address === session.publicKey) || accounts[0] || null;
+    accounts.find((a) => a.address === session.publicKey) ||
+    accounts[0] ||
+    matchedWallet.accounts.find((a) => a.address === session.publicKey) ||
+    matchedWallet.accounts[0] ||
+    null;
   if (!reconnected) {
     return null;
   }
 
-  const normalizedAccount = {
-    address: reconnected.address,
-    publicKey: new Uint8Array(reconnected.publicKey),
-  };
   activeStandardWallet = matchedWallet;
-  activeStandardAccount = normalizedAccount;
-  return { wallet: matchedWallet, account: normalizedAccount };
+  activeStandardAccount = reconnected;
+  return { wallet: matchedWallet, account: reconnected };
 }
 
 /**
@@ -446,7 +475,12 @@ export async function signActakeTransaction(
   // Strict blockchain signing: every stake, check-in, slash, and claim MUST broadcast & confirm on Solana Devnet.
   const requireBroadcast = options?.requireBroadcast !== false;
 
-  if (session.connectionKind === 'wallet-standard' || session.connectionKind === 'mwa') {
+  const isExternalStandardSession =
+    session.connectionKind === 'wallet-standard' ||
+    session.connectionKind === 'mwa' ||
+    (session.connectionKind === 'pollar' && session.pollarCustody === 'external');
+
+  if (isExternalStandardSession) {
     const rehydrated = await rehydrateStandardWallet(session);
     if (!rehydrated) {
       throw new Error(
@@ -467,13 +501,44 @@ export async function signActakeTransaction(
       | SolanaSignTransactionFeature
       | undefined;
 
-    // Prefer signAndSendTransaction on MWA (Android Seeker/Seed Vault) & Wallet Standard
+    // Strictly target Solana Devnet so Solflare / Phantom / Seed Vault never treat the tx as Mainnet
+    const targetChain = TARGET_SOLANA_CHAIN;
+
+    // On desktop extensions (like Solflare/Phantom), prefer signTransaction + our verified Devnet RPC
+    // broadcast when available so we control the exact Devnet RPC endpoint & preflight simulation;
+    // on MWA (Android Seeker/Seed Vault), prefer signAndSendTransaction.
+    const preferSignOnlyFirst = session.connectionKind !== 'mwa' && Boolean(signOnly);
+
+    if (preferSignOnlyFirst && signOnly) {
+      try {
+        const [result] = await signOnly.signTransaction({
+          transaction: serialized,
+          account: stdAccount,
+          chain: targetChain,
+        });
+        const broadcast = await broadcastSignedTransactionToDevnet(result.signedTransaction);
+        return {
+          signature: broadcast.signature,
+          signedVia: session.walletName,
+          broadcastedOnChain: true,
+          explorerUrl: broadcast.explorerUrl,
+          solscanUrl: buildDevnetSolscanTxUrl(broadcast.signature),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/reject|cancel|denied|network mismatch|insufficient|broadcast/i.test(msg)) {
+          throw err;
+        }
+        // Fall through to signAndSendTransaction only if wallet doesn't support signTransaction
+      }
+    }
+
     if (signAndSend) {
       try {
         const [result] = await signAndSend.signAndSendTransaction({
           transaction: serialized,
           account: stdAccount,
-          chain: session.chain,
+          chain: targetChain,
         });
         const sig = bs58.encode(result.signature);
         return {
@@ -485,19 +550,25 @@ export async function signActakeTransaction(
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        if (/reject|cancel|denied/i.test(msg)) {
+        if (/reject|cancel|denied|network mismatch/i.test(msg)) {
           throw err;
         }
-        // If wallet doesn't support direct send, fall back to signTransaction + RPC proxy broadcast
+        if (preferSignOnlyFirst || !signOnly) {
+          throw err instanceof Error
+            ? err
+            : new Error(
+                'Solana Devnet signing failed. Ensure your wallet is switched to Devnet with SOL for gas and try again.'
+              );
+        }
       }
     }
 
-    if (signOnly) {
+    if (signOnly && !preferSignOnlyFirst) {
       try {
         const [result] = await signOnly.signTransaction({
           transaction: serialized,
           account: stdAccount,
-          chain: session.chain,
+          chain: targetChain,
         });
         const broadcast = await broadcastSignedTransactionToDevnet(result.signedTransaction);
         return {

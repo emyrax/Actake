@@ -20,6 +20,8 @@ export const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey(
 );
 export const MIN_SOL_GAS_RESERVE = 0.002;
 export const LAMPORTS_PER_SOL_NUM = 1_000_000_000;
+/** Minimum lamports to keep a brand-new 0-byte Solana account rent-exempt (~0.00089088 SOL). */
+export const MIN_RENT_EXEMPT_LAMPORTS = 900_000;
 
 export function getTokenProgramIdForToken(token: TokenType): PublicKey {
   return token === 'SKR' ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
@@ -68,10 +70,12 @@ export const CONFIGURED_CLIENT_TREASURY_WALLET: string | null = parsePublicSolan
 );
 
 /**
- * Resolves the safe Solana destination for real Pollar/SPL stake deposits:
- * 1. If a custom Anchor Escrow Program is deployed, deposits target the Pool Vault PDA.
- * 2. Otherwise, deposits target the configured Escrow Vault Wallet (client env or server config).
- * 3. If neither is configured, returns safeForRealTokens=false so Pollar never sends real tokens to an unowned PDA.
+ * Resolves the safe Solana destination for direct SOL/SPL stake and GeoDrop hunt deposits:
+ * 1. Always prefers the configured on-curve Escrow Vault Wallet (client env or server config)
+ *    so direct SPL USDC / native SOL transfers and server-side disbursements never hit an
+ *    uninitialized off-curve PDA ("Invalid account" / trapped funds).
+ * 2. Only falls back to `poolPda` when no Escrow Wallet is configured (marked unsafe for direct
+ *    transfers unless an Anchor CPI instruction explicitly initializes the PDA in the same tx).
  */
 export function resolveStakeDepositDestination(params: {
   poolPda: string;
@@ -81,13 +85,6 @@ export function resolveStakeDepositDestination(params: {
   mode: 'anchor-pda' | 'escrow-wallet' | 'unconfigured-pda';
   safeForRealTokens: boolean;
 } {
-  if (IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED) {
-    return {
-      destination: params.poolPda,
-      mode: 'anchor-pda',
-      safeForRealTokens: true,
-    };
-  }
   const escrowWallet =
     parsePublicSolanaAddress(params.runtimeEscrowWallet) || CONFIGURED_CLIENT_ESCROW_WALLET;
   if (escrowWallet) {
@@ -99,7 +96,7 @@ export function resolveStakeDepositDestination(params: {
   }
   return {
     destination: params.poolPda,
-    mode: 'unconfigured-pda',
+    mode: IS_CUSTOM_ANCHOR_ESCROW_DEPLOYED ? 'anchor-pda' : 'unconfigured-pda',
     safeForRealTokens: false,
   };
 }
@@ -327,7 +324,10 @@ export function resolveDirectTransferPlan(params: {
       ? params.solPriceUsd
       : 150;
   const rawSolAmount = usdAmount / liveSolPrice;
-  const lamports = Math.max(5_000, Math.round(rawSolAmount * LAMPORTS_PER_SOL_NUM));
+  const lamports = Math.max(
+    MIN_RENT_EXEMPT_LAMPORTS,
+    Math.round(rawSolAmount * LAMPORTS_PER_SOL_NUM)
+  );
   const exactSolAmount = Number((lamports / LAMPORTS_PER_SOL_NUM).toFixed(6));
 
   if (!params.skipBalanceCheck && solBalance !== null) {
@@ -527,7 +527,27 @@ interface ParsedTokenAccountEntry {
   };
 }
 
-async function fetchSplTokenBalance(publicKey: string, mint: string): Promise<number> {
+export async function fetchDevnetAccountInfo(
+  address: string
+): Promise<{ exists: boolean; owner: string | null; lamports: number }> {
+  try {
+    const resp = await solanaRpc<{
+      value: { owner?: string; lamports?: number } | null;
+    }>('getAccountInfo', [address, { encoding: 'base64', commitment: 'confirmed' }]);
+    if (!resp?.value) {
+      return { exists: false, owner: null, lamports: 0 };
+    }
+    return {
+      exists: true,
+      owner: typeof resp.value.owner === 'string' ? resp.value.owner : null,
+      lamports: typeof resp.value.lamports === 'number' ? resp.value.lamports : 0,
+    };
+  } catch {
+    return { exists: false, owner: null, lamports: 0 };
+  }
+}
+
+export async function fetchSplTokenBalance(publicKey: string, mint: string): Promise<number> {
   try {
     const resp = await solanaRpc<{ value?: ParsedTokenAccountEntry[] }>(
       'getTokenAccountsByOwner',
@@ -1410,7 +1430,10 @@ export async function buildActakeEscrowTransferTransaction(params: {
       )
     );
   } else {
-    const lamports = Math.max(5_000, Math.round(params.directTransfer.lamports || 0));
+    const lamports = Math.max(
+      MIN_RENT_EXEMPT_LAMPORTS,
+      Math.round(params.directTransfer.lamports || 0)
+    );
     tx.add(
       SystemProgram.transfer({
         fromPubkey: payer,

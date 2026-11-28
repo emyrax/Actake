@@ -27,7 +27,8 @@ function getGeoDropsSupabase(): SupabaseClient | null {
 
 const SEED_ESCROW =
   process.env.ACTAKE_ESCROW_WALLET?.trim() ||
-  '9xActakeEscrowVaultDevnet1111111111111111111';
+  process.env.VITE_ACTAKE_ESCROW_WALLET?.trim() ||
+  '11111111111111111111111111111111';
 
 const memoryHunts = new Map<string, GeoHuntRecord>();
 
