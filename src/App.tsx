@@ -2003,6 +2003,13 @@ export default function App() {
                 claimingStakeId={claimingStakeId}
                 onSlashPersonalStake={handleSlashPersonalStake}
                 slashingStakeId={slashingStakeId}
+                onShareStake={(stake, shareUrl) => {
+                  pushToast(
+                    'success',
+                    `Share link ready for ${stake.categoryName}`,
+                    shareUrl.replace(/^https?:\/\//, '')
+                  );
+                }}
                 treasuryConfig={treasuryConfig}
               />
             )}

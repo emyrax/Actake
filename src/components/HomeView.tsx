@@ -21,6 +21,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -52,6 +53,7 @@ import {
 } from '../utils/timeUtils';
 import { ALARM_SOUNDS } from '../utils/alarmAudio';
 import { calculateDailyPayoutBreakdown } from '../utils/stakePayouts';
+import { buildSquadBlinkUrl } from '../solana/actakeEscrow';
 import geodropsArVisual from '../assets/images/geodrops_ar_hunt_visual_1795864407970.jpg';
 import { MascotDisplay } from './MascotDisplay';
 import { ScrollableCalendarStrip } from './ScrollableCalendarStrip';
@@ -103,6 +105,7 @@ interface HomeViewProps {
   claimingStakeId?: string | null;
   onSlashPersonalStake?: (stake: StakeCommitment) => Promise<void>;
   slashingStakeId?: string | null;
+  onShareStake?: (stake: StakeCommitment, shareUrl: string) => void;
   treasuryConfig?: TreasuryConfigSummary | null;
 }
 
@@ -196,12 +199,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
   claimingStakeId,
   onSlashPersonalStake,
   slashingStakeId,
+  onShareStake,
   treasuryConfig,
 }) => {
   const pollar = useActakePollar();
   const [timeFilter, setTimeFilter] = useState<TimeOfDayFilter>('all');
   const [vaultModalMode, setVaultModalMode] = useState<'fund' | 'withdraw' | null>(null);
   const [copiedWalletAddr, setCopiedWalletAddr] = useState(false);
+  const [sharedStakeId, setSharedStakeId] = useState<string | null>(null);
   const [pendingForfeitStake, setPendingForfeitStake] = useState<StakeCommitment | null>(null);
   const [quickActionsExpanded, setQuickActionsExpanded] = useState(false);
   const [balanceDisplayUnit, setBalanceDisplayUnit] = useState<'USDC' | 'SOL'>('USDC');
@@ -220,6 +225,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const prevVisibleIndexRef = useRef<Record<string, number>>({});
   const slashTimersRef = useRef<Record<string, number>>({});
   const debitTimerRef = useRef<number | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
 
   const todayFormatted = useMemo(() => {
     const d = new Date(nowMs);
@@ -325,6 +331,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       });
       if (debitTimerRef.current !== null) {
         window.clearTimeout(debitTimerRef.current);
+      }
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
       }
     };
   }, []);
@@ -502,6 +511,75 @@ export const HomeView: React.FC<HomeViewProps> = ({
     } catch {
       // ignore clipboard errors
     }
+  };
+
+  const handleShareStake = async (stake: StakeCommitment) => {
+    const fmt = formatClockTime12h(stake.alarmHour, stake.alarmMinute);
+    const shareUrl = buildSquadBlinkUrl({
+      poolId: stake.id,
+      squadName: stake.poolName || stake.squadName || stake.categoryName,
+      amount: stake.amount,
+      token: stake.token,
+      alarmTime: fmt.full,
+      escrowPda: stake.escrowPda,
+    });
+
+    const shareTitle = `Join my ${stake.categoryName} stake on Actake`;
+    const shareText = `I staked $${stake.amount.toFixed(2)} ${stake.token} (${fmt.full} daily proof) on Actake. Join my accountability challenge:`;
+
+    let usedNativeShare = false;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: shareTitle,
+          text: shareText,
+          url: shareUrl,
+        });
+        usedNativeShare = true;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    if (!usedNativeShare) {
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(shareUrl);
+          copied = true;
+        }
+      } catch {
+        // fallback below
+      }
+      if (!copied && typeof document !== 'undefined') {
+        try {
+          const textarea = document.createElement('textarea');
+          textarea.value = shareUrl;
+          textarea.setAttribute('readonly', '');
+          textarea.style.position = 'fixed';
+          textarea.style.opacity = '0';
+          document.body.appendChild(textarea);
+          textarea.select();
+          copied = document.execCommand('copy');
+          document.body.removeChild(textarea);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    setSharedStakeId(stake.id);
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+    }
+    shareTimerRef.current = window.setTimeout(() => {
+      setSharedStakeId(null);
+      shareTimerRef.current = null;
+    }, 2200);
+
+    onShareStake?.(stake, shareUrl);
   };
 
   const handleInstantDepositUsdc = () => {
@@ -909,14 +987,47 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onTriggerTestAlarm(stake)}
-                      className="min-h-[44px] px-5 py-2 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <BellRing className="w-3.5 h-3.5" />
-                      <span>Verify / Simulate Alarm</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleShareStake(stake)}
+                        aria-label={`Share ${stake.categoryName} stake link`}
+                        title={buildSquadBlinkUrl({
+                          poolId: stake.id,
+                          squadName: stake.poolName || stake.squadName || stake.categoryName,
+                          amount: stake.amount,
+                          token: stake.token,
+                          alarmTime: clockFmt.full,
+                          escrowPda: stake.escrowPda,
+                        })}
+                        className={`min-h-[44px] px-4 py-2 rounded-full border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                          sharedStakeId === stake.id
+                            ? 'bg-[#ECFDF5] border-[#BBF7D0] text-[#16A34A]'
+                            : 'bg-white border-[#EFE2D9] hover:border-[#F16A2E]/60 hover:bg-[#FFF9F5] text-[#111114]'
+                        }`}
+                      >
+                        {sharedStakeId === stake.id ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Link Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Share2 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                            <span>Share</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onTriggerTestAlarm(stake)}
+                        className="min-h-[44px] px-5 py-2 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <BellRing className="w-3.5 h-3.5" />
+                        <span>Verify / Simulate Alarm</span>
+                      </button>
+                    </div>
                   </div>
                 </>
               );
@@ -1397,7 +1508,38 @@ export const HomeView: React.FC<HomeViewProps> = ({
                                 </a>
                               )}
                             </div>
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleShareStake(stake)}
+                                aria-label={`Share ${stake.categoryName} stake link`}
+                                title={buildSquadBlinkUrl({
+                                  poolId: stake.id,
+                                  squadName:
+                                    stake.poolName || stake.squadName || stake.categoryName,
+                                  amount: stake.amount,
+                                  token: stake.token,
+                                  alarmTime: fmt.full,
+                                  escrowPda: stake.escrowPda,
+                                })}
+                                className={`min-h-[40px] px-3 py-1.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                                  sharedStakeId === stake.id
+                                    ? 'bg-[#ECFDF5] border-[#BBF7D0] text-[#16A34A]'
+                                    : 'bg-white border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] hover:text-[#F16A2E]'
+                                }`}
+                              >
+                                {sharedStakeId === stake.id ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Share2 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                                    <span>Share</span>
+                                  </>
+                                )}
+                              </button>
                               {onSlashPersonalStake && (
                                 <button
                                   type="button"
