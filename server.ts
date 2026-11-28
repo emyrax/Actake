@@ -1,19 +1,26 @@
 import express from 'express';
+import http from 'http';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import {
+  Ed25519Program,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  TransactionInstruction,
+} from '@solana/web3.js';
 import bs58 from 'bs58';
 import {
   checkSupabaseHealth,
   computePoolSettlementQuote,
   createPoolRecord,
+  getAllContestantPoolRecords,
   getLiveGlobalActivity,
   getPoolById,
-  getPoolsTractionMap,
   getSquadFeedAndLeaderboard,
   getTreasurySummary,
   isSupabaseActive,
@@ -23,8 +30,55 @@ import {
   recordPersonalSlash,
   recordPoolSettlement,
   recordVerifiedCheckin,
-  resolvePoolByIdentifier,
 } from './src/server/supabaseStore.ts';
+import {
+  createGeoHunt,
+  getGeoDropGlbAsset,
+  getGeoHuntById,
+  joinGeoHunt,
+  listGeoHuntClaims,
+  listPublicGeoHunts,
+  recordGeoHuntClaim,
+  storeGeoDropGlbAsset,
+} from './src/server/geoDropsStore.ts';
+import type {
+  GeoDropAi3DBlueprint,
+  GeoDropAi3DPart,
+  GeoDropAiPrimitiveShape,
+  GeoDropArAsset,
+} from './src/types/geodrops.ts';
+import { isPointInsidePolygon } from './src/hooks/hunts/geoMath.ts';
+import {
+  attachHuntPresenceWebSocket,
+  getLiveHuntersSnapshot,
+} from './src/server/huntPresenceHub.ts';
+import {
+  computeStepStakeClaimQuote,
+  createStepStakePoolRecord,
+  getStepStakePoolById,
+  joinStepStakePoolRecord,
+  listStepStakePools,
+  markStepStakeQuitterSlashed,
+  recordStepStakeDailyCheckin,
+  settleAndClaimStepStakeRecord,
+} from './src/server/stepStakeStore.ts';
+import type {
+  AccountabilityTrackCategory,
+  StepStakeVisibility,
+} from './src/features/accountability-pools/types.ts';
+import {
+  checkUsernameAvailability,
+  claimOrUpdateUsername,
+  getUserProfileByWallet,
+} from './src/server/usernameStore.ts';
+import {
+  assertAndConsumeTxSignature,
+  disburseEscrowRewardOnChain,
+  getExistingClaimSlot,
+  getServerEscrowDisbursementStatus,
+  markClaimSlotConsumed,
+  verifySolanaTransactionOnChain,
+} from './src/server/solanaOnChain.ts';
 
 dotenv.config();
 
@@ -75,6 +129,61 @@ function loadOracleKeypair(): {
 }
 
 const oracleKeys = loadOracleKeypair();
+
+function loadGeoDropOracleKeypair(): {
+  privateKey: crypto.KeyObject;
+  publicKey: crypto.KeyObject;
+  publicKeyBytes: Uint8Array;
+  publicKeyHex: string;
+  publicKeyBase58: string;
+} {
+  const rawEnv = process.env.GEODROP_ORACLE_SECRET_KEY?.trim();
+  if (rawEnv) {
+    try {
+      let seedBytes: Buffer | null = null;
+      if (rawEnv.startsWith('[')) {
+        const arr = JSON.parse(rawEnv) as unknown;
+        if (Array.isArray(arr) && arr.length >= 32) {
+          seedBytes = Buffer.from(arr.slice(0, 32).map((n) => Number(n) & 0xff));
+        }
+      } else if (/^[0-9a-fA-F]{64,128}$/.test(rawEnv)) {
+        seedBytes = Buffer.from(rawEnv.slice(0, 64), 'hex');
+      } else {
+        const decoded = bs58.decode(rawEnv);
+        if (decoded.length >= 32) {
+          seedBytes = Buffer.from(decoded.slice(0, 32));
+        }
+      }
+      if (seedBytes && seedBytes.length === 32) {
+        const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+        const pkcs8Der = Buffer.concat([pkcs8Prefix, seedBytes]);
+        const privateKey = crypto.createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+        const publicKey = crypto.createPublicKey(privateKey);
+        const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+        const rawPub = Buffer.from(spkiDer).subarray(-32);
+        return {
+          privateKey,
+          publicKey,
+          publicKeyBytes: new Uint8Array(rawPub),
+          publicKeyHex: rawPub.toString('hex'),
+          publicKeyBase58: bs58.encode(rawPub),
+        };
+      }
+    } catch {
+      // Fall through cleanly to the default server Ed25519 oracle keypair
+    }
+  }
+
+  return {
+    privateKey: oracleKeys.privateKey,
+    publicKey: oracleKeys.publicKey,
+    publicKeyBytes: new Uint8Array(Buffer.from(oracleKeys.publicKeyHex, 'hex')),
+    publicKeyHex: oracleKeys.publicKeyHex,
+    publicKeyBase58: oracleKeys.publicKeyBase58,
+  };
+}
+
+const geoDropOracleKeys = loadGeoDropOracleKeypair();
 const airdropCooldownMap = new Map<string, number>();
 
 function getGeminiClient(): GoogleGenAI {
@@ -968,12 +1077,15 @@ Return ONLY valid JSON matching the schema.`,
   const liveConfirmed = Boolean(parsed.liveConfirmed);
   const verified = Boolean(parsed.verified) && liveConfirmed && confidence >= 0.8;
 
-  // Deterministic PRD binary payload: pool_pubkey (32B) || user_pubkey (32B) || day_index (1B) || proof_hash (32B)
-  const dayByte = Buffer.from([Number(params.dayIndex) & 0xff]);
+  // Exact 98-byte Anchor Ed25519 payload matching programs/actake_escrow/src/lib.rs:
+  // pool_pubkey (32B) || user_pubkey (32B) || day_index (u16 LE, 1-based, 2B) || proof_hash (32B)
+  const normalizedDayIndex = Math.max(1, Math.min(365, Math.round(Number(params.dayIndex) || 1)));
+  const dayBuf = Buffer.alloc(2);
+  dayBuf.writeUInt16LE(normalizedDayIndex, 0);
   const binaryPayload = Buffer.concat([
     to32BytePubkeyBuffer(params.poolPubkey),
     to32BytePubkeyBuffer(params.userPubkey),
-    dayByte,
+    dayBuf,
     proofHashBuf,
   ]);
 
@@ -1123,7 +1235,7 @@ export function createApiApp(): express.Express {
     applySolanaActionsCors(res);
     try {
       const poolId = String(req.params.poolId || '').trim();
-      const pool = (await resolvePoolByIdentifier(poolId)) || (await getPoolById(poolId)) || (await listPools(1))[0];
+      const pool = (await getPoolById(poolId)) || (await listPools(1))[0];
       const baseOrigin = resolveBaseOrigin(req);
 
       if (!pool) {
@@ -1174,7 +1286,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const pool = (await resolvePoolByIdentifier(poolId)) || (await getPoolById(poolId)) || (await listPools(1))[0];
+      const pool = (await getPoolById(poolId)) || (await listPools(1))[0];
       if (!pool) {
         res.status(404).json({ message: 'Pool not found.' });
         return;
@@ -1258,8 +1370,7 @@ export function createApiApp(): express.Express {
   app.post('/api/pools', async (req, res) => {
     try {
       const {
-        id: rawId,
-        inviteCode: rawInviteCode,
+        id: requestedId,
         title,
         poolPubkey,
         creatorPubkey,
@@ -1281,27 +1392,32 @@ export function createApiApp(): express.Express {
       const cleanTitle = String(title || '').trim();
       const cleanCreator = String(creatorPubkey || '').trim();
       const amountNum = Number(stakeAmount);
-      const rawIdStr = typeof rawId === 'string' ? rawId.trim() : '';
-      const cleanId = /^[a-zA-Z0-9_-]{3,80}$/.test(rawIdStr) ? rawIdStr : undefined;
-      const rawCodeStr = typeof rawInviteCode === 'string' ? rawInviteCode.trim().toUpperCase() : '';
-      const cleanInviteCode = /^[A-Z0-9-]{4,16}$/.test(rawCodeStr) ? rawCodeStr : undefined;
+      const rawId = typeof requestedId === 'string' ? requestedId.trim().toLowerCase() : '';
+      const safeId = /^[a-z0-9][a-z0-9-]{2,63}$/.test(rawId) ? rawId : undefined;
 
       if (!cleanTitle || cleanTitle.length > 80) {
         res.status(400).json({ error: 'Pool title must be between 1 and 80 characters.' });
         return;
       }
-      if (!cleanCreator) {
-        res.status(400).json({ error: 'creatorPubkey is required.' });
+      if (!cleanCreator || !parseValidSolanaAddress(cleanCreator)) {
+        res.status(400).json({ error: 'Valid Solana creatorPubkey is required.' });
         return;
       }
-      if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 10000) {
-        res.status(400).json({ error: 'stakeAmount must be between 1 and 10,000.' });
+      if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 1_000_000) {
+        res.status(400).json({ error: 'stakeAmount must be at least $1.' });
         return;
       }
 
+      const rawJoinSig = String(joinedTxSignature || '').trim();
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: rawJoinSig,
+        allowedSigners: [cleanCreator],
+        actionLabel: 'Pool stake transaction',
+      });
+      assertAndConsumeTxSignature(verifiedTx.signature, `habit:create:${cleanCreator}:${safeId || cleanTitle}`);
+
       const pool = await createPoolRecord({
-        id: cleanId,
-        inviteCode: cleanInviteCode,
+        id: safeId,
         title: cleanTitle,
         poolPubkey: String(poolPubkey || `ACTKPool${Date.now().toString(36)}`),
         creatorPubkey: cleanCreator,
@@ -1311,63 +1427,23 @@ export function createApiApp(): express.Express {
         tokenSymbol: tokenSymbol === 'SKR' ? 'SKR' : 'USDC',
         poolType: poolType === 0 || poolType === 2 ? poolType : 1,
         stakeAmount: amountNum,
-        totalDays: Math.max(1, Math.min(30, Number(totalDays) || 7)),
+        totalDays: Math.max(1, Math.min(365, Math.round(Number(totalDays) || 1))),
         alarmHour: Math.max(0, Math.min(23, Number(alarmHour) || 7)),
         alarmMinute: Math.max(0, Math.min(59, Number(alarmMinute) || 0)),
         targetLat: typeof targetLat === 'number' ? targetLat : null,
         targetLng: typeof targetLng === 'number' ? targetLng : null,
         radiusMeters: Math.max(25, Math.min(1000, Number(radiusMeters) || 150)),
-        joinedTxSignature: String(joinedTxSignature || `join_${Date.now()}`),
+        joinedTxSignature: verifiedTx.signature,
       });
 
-      res.status(201).json({ pool });
+      res.status(201).json({
+        pool,
+        txVerification: verifiedTx,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to create pool.';
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  app.get('/api/pools/resolve', async (req, res) => {
-    try {
-      const rawQuery = String(req.query.q || '').trim();
-      if (!rawQuery || rawQuery.length > 500) {
-        res.status(400).json({ error: 'Provide a valid pool link, Blink URL, or invite code.' });
-        return;
-      }
-      const pool = await resolvePoolByIdentifier(rawQuery);
-      if (!pool) {
-        res.status(404).json({ error: 'No matching accountability pool found for that link or code.' });
-        return;
-      }
-      const result = await getSquadFeedAndLeaderboard(pool.id);
-      if (!result.pool) {
-        res.status(404).json({ error: 'Pool not found.' });
-        return;
-      }
-      res.json(result);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to resolve pool link or code.';
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  app.get('/api/pools/traction', async (req, res) => {
-    try {
-      const rawIds = String(req.query.ids || '').trim();
-      if (!rawIds) {
-        res.json({ tractionByPoolId: {} });
-        return;
-      }
-      const ids = rawIds
-        .split(',')
-        .map((id) => id.trim())
-        .filter((id) => /^[a-zA-Z0-9_-]{3,80}$/.test(id))
-        .slice(0, 25);
-      const tractionByPoolId = await getPoolsTractionMap(ids);
-      res.json({ tractionByPoolId });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to load pool traction.';
-      res.status(500).json({ error: msg });
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(msg) ? 400 : 500;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -1406,27 +1482,47 @@ export function createApiApp(): express.Express {
       const poolId = String(req.params.poolId || '').trim();
       const userPubkey = String(req.body?.userPubkey || '').trim();
       const displayName = req.body?.displayName ? String(req.body.displayName).slice(0, 32) : undefined;
-      const joinedTxSignature = String(req.body?.joinedTxSignature || `join_${Date.now()}`);
+      const rawJoinSig = String(req.body?.joinedTxSignature || '').trim();
 
-      if (!userPubkey) {
-        res.status(400).json({ error: 'userPubkey is required to join pool.' });
+      if (!userPubkey || !parseValidSolanaAddress(userPubkey)) {
+        res.status(400).json({ error: 'Valid Solana userPubkey is required to join pool.' });
         return;
       }
+
+      const existingPool = await getPoolById(poolId);
+      if (!existingPool) {
+        res.status(404).json({ error: 'Pool not found.' });
+        return;
+      }
+      if (existingPool.poolType === 0 && existingPool.creatorPubkey !== userPubkey) {
+        res.status(403).json({
+          error: 'This is a private Solo Habit Stake pool. Only the creator can participate.',
+        });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: rawJoinSig,
+        allowedSigners: [userPubkey],
+        actionLabel: 'Pool join stake transaction',
+      });
+      assertAndConsumeTxSignature(verifiedTx.signature, `habit:join:${poolId}:${userPubkey}`);
 
       const joined = await joinPoolRecord(poolId, {
         userPubkey,
         displayName,
-        joinedTxSignature,
+        joinedTxSignature: verifiedTx.signature,
       });
 
       if (!joined) {
         res.status(404).json({ error: 'Pool not found.' });
         return;
       }
-      res.json(joined);
+      res.json({ ...joined, txVerification: verifiedTx });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to join pool.';
-      res.status(500).json({ error: msg });
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(msg) ? 400 : 500;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -2062,6 +2158,8 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
         userPubkey,
         fallbackPrincipal,
         fallbackToken,
+        totalDays,
+        dayIndex,
         txSignature,
         onchainConfirmed = false,
       } = req.body ?? {};
@@ -2079,6 +2177,14 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
             ? fallbackPrincipal
             : undefined,
         fallbackToken: fallbackToken === 'SKR' ? 'SKR' : 'USDC',
+        totalDays:
+          typeof totalDays === 'number' && Number.isFinite(totalDays) && totalDays >= 1
+            ? Math.min(365, Math.round(totalDays))
+            : undefined,
+        dayIndex:
+          typeof dayIndex === 'number' && Number.isFinite(dayIndex) && dayIndex >= 1
+            ? Math.min(365, Math.round(dayIndex))
+            : undefined,
       });
 
       const settlementPayload = Buffer.from(
@@ -2090,18 +2196,78 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
         .toString('hex');
 
       const treasuryConfig = resolveTreasuryConfig();
+      const normalizedUser = userPubkey.trim();
+      const effectiveDay =
+        typeof dayIndex === 'number' && Number.isFinite(dayIndex) && dayIndex >= 1
+          ? Math.min(365, Math.round(dayIndex))
+          : 1;
+
       let recordedSettlement = null;
+      let txVerification = null;
+      let payoutTxSignature: string | null = null;
+      let payoutSolscanUrl: string | null = null;
+      let payoutExplorerUrl: string | null = null;
+      let payoutStatus:
+        | 'disbursed'
+        | 'claim_verified_escrow_unconfigured'
+        | 'escrow_insufficient_funds' = getServerEscrowDisbursementStatus().configured
+        ? 'disbursed'
+        : 'claim_verified_escrow_unconfigured';
+      let payoutDetail: string | undefined;
+
       if (typeof txSignature === 'string' && txSignature.trim().length > 0) {
+        const cleanSig = txSignature.trim();
+        txVerification = await verifySolanaTransactionOnChain({
+          signature: cleanSig,
+          allowedSigners: [normalizedUser],
+          actionLabel: 'Habit reward claim transaction',
+        });
+
+        const claimSlotKey = `habit:${quote.poolId}:${normalizedUser}:${effectiveDay}`;
+        assertAndConsumeTxSignature(txVerification.signature, claimSlotKey);
+
+        const existingSlot = getExistingClaimSlot(claimSlotKey);
+        if (existingSlot) {
+          payoutTxSignature = existingSlot.payoutTxSignature;
+          payoutStatus = existingSlot.payoutStatus;
+          payoutSolscanUrl = existingSlot.payoutTxSignature
+            ? `https://solscan.io/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+            : null;
+          payoutExplorerUrl = existingSlot.payoutTxSignature
+            ? `https://explorer.solana.com/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+            : null;
+          payoutDetail = 'Daily reward payout already recorded for this day.';
+        } else {
+          const disbursement = await disburseEscrowRewardOnChain({
+            recipientPubkey: normalizedUser,
+            usdAmount: quote.totalPayout,
+            tokenSymbol: quote.tokenSymbol,
+            poolId: quote.poolId,
+            dayIndex: effectiveDay,
+            claimTxSignature: txVerification.signature,
+          });
+          payoutTxSignature = disbursement.payoutTxSignature;
+          payoutSolscanUrl = disbursement.payoutSolscanUrl;
+          payoutExplorerUrl = disbursement.payoutExplorerUrl;
+          payoutStatus = disbursement.status;
+          payoutDetail = disbursement.detail;
+          markClaimSlotConsumed(claimSlotKey, {
+            claimTxSignature: txVerification.signature,
+            payoutTxSignature,
+            payoutStatus,
+          });
+        }
+
         recordedSettlement = await recordPoolSettlement({
           poolId: quote.poolId,
-          userPubkey: userPubkey.trim(),
+          userPubkey: normalizedUser,
           tokenSymbol: quote.tokenSymbol,
           principalAmount: quote.principalAmount,
           slashedBonus: quote.netSlashedBonus,
           protocolFee: quote.protocolFee,
           totalPayout: quote.totalPayout,
-          txSignature: txSignature.trim(),
-          onchainConfirmed: Boolean(onchainConfirmed),
+          txSignature: txVerification.signature,
+          onchainConfirmed: true,
           oracleSignature,
           escrowWallet: treasuryConfig.escrowWallet,
           treasuryWallet: treasuryConfig.treasuryWallet,
@@ -2114,15 +2280,23 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
         oraclePublicKeyHex: oracleKeys.publicKeyHex,
         oracleSignature,
         settlement: recordedSettlement,
+        txVerification,
+        payoutTxSignature,
+        payoutSolscanUrl,
+        payoutExplorerUrl,
+        payoutStatus,
+        payoutDetail,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Pool settlement calculation failed.';
-      res.status(500).json({ error: message });
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
     }
   });
 
   // ============================================================================
-  // PERSONAL (SOLO) COMMITMENT SLASH -> 100% ROUTED TO ACTAKE FEE TREASURY
+  // PERSONAL (SOLO) COMMITMENT SLASH:
+  // Once (1d) = 50% Treasury / 50% Owner; Multi-day (>1d) = Missed Day Ratio to Treasury
   // ============================================================================
   app.post('/api/pools/:poolId/slash', async (req, res) => {
     try {
@@ -2131,6 +2305,8 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
         userPubkey,
         poolTitle,
         stakeAmount,
+        totalDays = 1,
+        dayIndex = 1,
         tokenSymbol,
         txSignature = '',
         onchainConfirmed = false,
@@ -2148,53 +2324,77 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
       }
 
       const parsedAmount = Number(stakeAmount);
-      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100_000) {
+      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1_000_000) {
         res.status(400).json({ error: 'Stake amount must be a positive number.' });
         return;
       }
 
+      const cleanTxSig = typeof txSignature === 'string' ? txSignature.trim() : '';
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: cleanTxSig,
+        allowedSigners: [validUserPubkey],
+        actionLabel: 'Solo slash settlement transaction',
+      });
+      const safeTotalDays = Math.max(1, Math.min(365, Math.round(Number(totalDays) || 1)));
+      const safeDayIndex = Math.max(1, Math.min(safeTotalDays, Math.round(Number(dayIndex) || 1)));
+      assertAndConsumeTxSignature(
+        verifiedTx.signature,
+        `habit:slash:${poolId}:${validUserPubkey}:${safeDayIndex}`
+      );
+
       const normalizedToken = tokenSymbol === 'SKR' ? 'SKR' : 'USDC';
       const treasuryConfig = resolveTreasuryConfig();
-      const expectedTreasuryShare = Number((parsedAmount * 0.5).toFixed(2));
-      const expectedOwnerRefund = Number((parsedAmount - expectedTreasuryShare).toFixed(2));
 
+      const slashRuleTag = safeTotalDays === 1 ? 'once_50_50' : `day_${safeDayIndex}_of_${safeTotalDays}`;
       const slashPayload = Buffer.from(
-        `actake:solo_slash_50_50:${poolId}:${validUserPubkey}:${expectedTreasuryShare.toFixed(2)}:${expectedOwnerRefund.toFixed(2)}:${normalizedToken}:${treasuryConfig.treasuryWallet || 'treasury'}`,
+        `actake:solo_slash:${slashRuleTag}:${poolId}:${validUserPubkey}:${parsedAmount.toFixed(2)}:${normalizedToken}:${treasuryConfig.treasuryWallet || 'treasury'}`,
         'utf-8'
       );
       const oracleSignature = crypto
         .sign(null, slashPayload, oracleKeys.privateKey)
         .toString('hex');
 
-      const { entry, alreadySlashed, treasuryAmount, ownerRefundAmount } =
-        await recordPersonalSlash({
-          poolId,
-          poolTitle: typeof poolTitle === 'string' ? poolTitle.slice(0, 120) : undefined,
-          userPubkey: validUserPubkey,
-          stakeAmount: parsedAmount,
-          tokenSymbol: normalizedToken,
-          escrowWallet: treasuryConfig.escrowWallet || '',
-          treasuryWallet: treasuryConfig.treasuryWallet || '',
-          txSignature: typeof txSignature === 'string' ? txSignature.trim().slice(0, 140) : '',
-          onchainConfirmed: Boolean(onchainConfirmed),
-          oracleSignature,
-        });
+      const {
+        entry,
+        alreadySlashed,
+        treasuryAmount,
+        ownerRefundAmount,
+        slashRule,
+      } = await recordPersonalSlash({
+        poolId,
+        poolTitle: typeof poolTitle === 'string' ? poolTitle.slice(0, 120) : undefined,
+        userPubkey: validUserPubkey,
+        stakeAmount: parsedAmount,
+        totalDays: safeTotalDays,
+        dayIndex: safeDayIndex,
+        tokenSymbol: normalizedToken,
+        escrowWallet: treasuryConfig.escrowWallet || '',
+        treasuryWallet: treasuryConfig.treasuryWallet || '',
+        txSignature: verifiedTx.signature,
+        onchainConfirmed: Boolean(onchainConfirmed || verifiedTx.verified),
+        oracleSignature,
+      });
 
       res.json({
         slashed: true,
         alreadySlashed,
-        routedToTreasuryPct: 50,
-        returnedToOwnerPct: 50,
+        slashRule,
+        totalDays: safeTotalDays,
+        dayIndex: safeDayIndex,
+        routedToTreasuryPct: safeTotalDays === 1 ? 50 : Number(((1 / safeTotalDays) * 100).toFixed(2)),
+        returnedToOwnerPct: safeTotalDays === 1 ? 50 : 0,
         treasuryAmount,
         ownerRefundAmount,
         treasury: treasuryConfig,
         entry,
+        txVerification: verifiedTx,
         oraclePublicKeyHex: oracleKeys.publicKeyHex,
         oracleSignature,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to record personal stake slash.';
-      res.status(500).json({ error: message });
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
     }
   });
 
@@ -2734,6 +2934,1551 @@ Keep itemName as "${selectedTemplate.itemName}" and write a fresh, motivating, s
     }
   });
 
+  // =========================================================================
+  // GeoDrops AR Scavenger Hunts API (/api/hunts/*) — Strictly Isolated
+  // =========================================================================
+  const ALLOWED_AI_SHAPES = new Set<GeoDropAiPrimitiveShape>([
+    'box',
+    'cylinder',
+    'sphere',
+    'torus',
+    'cone',
+    'capsule',
+    'dodecahedron',
+  ]);
+
+  const sanitizeHexColor = (val: unknown, fallback: string): string => {
+    const s = String(val ?? '').trim();
+    return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toUpperCase() : fallback;
+  };
+
+  const clampNum = (val: unknown, min: number, max: number, fallback: number): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
+
+  const sanitizeAiBlueprint = (raw: unknown): GeoDropAi3DBlueprint | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const rawParts = Array.isArray(obj.parts) ? obj.parts : [];
+    const parts: GeoDropAi3DPart[] = [];
+
+    for (const item of rawParts.slice(0, 14)) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const shapeCandidate = String(p.shape ?? 'box').toLowerCase() as GeoDropAiPrimitiveShape;
+      const shape: GeoDropAiPrimitiveShape = ALLOWED_AI_SHAPES.has(shapeCandidate)
+        ? shapeCandidate
+        : 'box';
+
+      const posArr = Array.isArray(p.position) ? p.position : [0, 0, 0];
+      const rotArr = Array.isArray(p.rotation) ? p.rotation : [0, 0, 0];
+      const sclArr = Array.isArray(p.scale) ? p.scale : [0.5, 0.5, 0.5];
+
+      parts.push({
+        shape,
+        position: [
+          clampNum(posArr[0], -1.8, 1.8, 0),
+          clampNum(posArr[1], -1.8, 1.8, 0),
+          clampNum(posArr[2], -1.8, 1.8, 0),
+        ],
+        rotation: [
+          clampNum(rotArr[0], -6.284, 6.284, 0),
+          clampNum(rotArr[1], -6.284, 6.284, 0),
+          clampNum(rotArr[2], -6.284, 6.284, 0),
+        ],
+        scale: [
+          clampNum(sclArr[0], 0.08, 2.2, 0.5),
+          clampNum(sclArr[1], 0.08, 2.2, 0.5),
+          clampNum(sclArr[2], 0.08, 2.2, 0.5),
+        ],
+        colorHex: sanitizeHexColor(p.colorHex, '#F16A2E'),
+        metalness: clampNum(p.metalness, 0, 1, 0.45),
+        roughness: clampNum(p.roughness, 0.08, 1, 0.35),
+        emissiveHex: p.emissiveHex ? sanitizeHexColor(p.emissiveHex, '#000000') : undefined,
+        emissiveIntensity:
+          p.emissiveIntensity !== undefined ? clampNum(p.emissiveIntensity, 0, 2.2, 0) : undefined,
+      });
+    }
+
+    if (parts.length < 2) return null;
+
+    const finishRaw = String(obj.finish ?? 'metallic');
+    const finish: GeoDropAi3DBlueprint['finish'] =
+      finishRaw === 'glossy' || finishRaw === 'matte' || finishRaw === 'neon_glass'
+        ? finishRaw
+        : 'metallic';
+
+    return {
+      title: String(obj.title ?? 'Brand 3D Sculpture').trim().slice(0, 64) || 'Brand 3D Sculpture',
+      summary: String(obj.summary ?? 'AI-sculpted 3D AR collectible').trim().slice(0, 180),
+      finish,
+      primaryColorHex: sanitizeHexColor(obj.primaryColorHex, '#18181B'),
+      accentColorHex: sanitizeHexColor(obj.accentColorHex, '#F16A2E'),
+      glowColorHex: sanitizeHexColor(obj.glowColorHex, '#FBBF24'),
+      parts,
+    };
+  };
+
+  const sanitizeImageDataUrl = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    const match = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) return undefined;
+    // Cap decoded image size to <= 4 MB
+    const byteLength = Math.floor((match[2].length * 3) / 4);
+    if (byteLength < 64 || byteLength > 4 * 1024 * 1024) return undefined;
+    return trimmed;
+  };
+
+  const sanitizeGeoDropArAsset = (raw: unknown): GeoDropArAsset | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const kindRaw = String(obj.kind ?? 'chest');
+    const kind: GeoDropArAsset['kind'] =
+      kindRaw === 'image_depth' || kindRaw === 'ai_3d_sculpture' || kindRaw === 'custom_glb'
+        ? kindRaw
+        : 'chest';
+
+    if (kind === 'chest') {
+      return { kind: 'chest' };
+    }
+
+    const brandName = String(obj.brandName ?? '').trim().slice(0, 60) || undefined;
+    const accentHex = obj.accentHex ? sanitizeHexColor(obj.accentHex, '#F16A2E') : undefined;
+    const imageDataUrl = sanitizeImageDataUrl(obj.imageDataUrl);
+    const frameRaw = String(obj.frameStyle ?? 'card');
+    const frameStyle: GeoDropArAsset['frameStyle'] =
+      frameRaw === 'medallion' || frameRaw === 'cutout' ? frameRaw : 'card';
+    const depthStrength = clampNum(obj.depthStrength, 0.15, 1.0, 0.65);
+
+    if (kind === 'image_depth') {
+      if (!imageDataUrl) return null;
+      return {
+        kind: 'image_depth',
+        brandName,
+        imageDataUrl,
+        depthStrength,
+        frameStyle,
+        accentHex,
+      };
+    }
+
+    if (kind === 'ai_3d_sculpture') {
+      const aiBlueprint = sanitizeAiBlueprint(obj.aiBlueprint);
+      if (!aiBlueprint) return null;
+      return {
+        kind: 'ai_3d_sculpture',
+        brandName,
+        imageDataUrl,
+        accentHex: accentHex || aiBlueprint.accentColorHex,
+        aiBlueprint,
+      };
+    }
+
+    // custom_glb: strictly allow only verified same-origin /api/hunts/assets/<24-hex> URLs
+    const urlStr = String(obj.modelAssetUrl ?? '').trim();
+    if (!/^\/api\/hunts\/assets\/[a-f0-9]{24}$/.test(urlStr)) {
+      return null;
+    }
+
+    return {
+      kind: 'custom_glb',
+      brandName,
+      accentHex,
+      modelAssetUrl: urlStr,
+      modelFileName: String(obj.modelFileName ?? 'custom-model.glb').trim().slice(0, 80),
+      modelSizeBytes: clampNum(obj.modelSizeBytes, 1, 10 * 1024 * 1024, 0),
+    };
+  };
+
+  app.post('/api/hunts/ai-to-3d', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const safeDataUrl = sanitizeImageDataUrl(body.imageDataUrl);
+      if (!safeDataUrl) {
+        res.status(400).json({
+          error: 'Upload a valid PNG, JPEG, or WebP brand image (up to 4 MB) before converting to 3D.',
+        });
+        return;
+      }
+
+      const brandName = String(body.brandName ?? '').trim().slice(0, 60);
+      const styleHint = String(body.hint ?? '').trim().slice(0, 160);
+      const mimeMatch = safeDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+      const mimeType = mimeMatch?.[1] || 'image/png';
+      const base64Data = safeDataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Data,
+              },
+            },
+            {
+              text: `You are a 3D AR collectible sculptor for Solana mobile scavenger hunts.
+Inspect the uploaded brand image${brandName ? ` for "${brandName}"` : ''}${styleHint ? ` (style note: ${styleHint})` : ''}.
+Design a cohesive, iconic volumetric 3D AR sculpture inspired by the object, silhouette, colors, and brand vibe in this image (for example: a sleek trophy pedestal, stylized beverage can, sneaker totem, cosmic emblem relic, geometric mascot statue, or luxury vault).
+Rules:
+1. Extract the exact dominant brand primaryColorHex, accentColorHex, and glowColorHex (#RRGGBB).
+2. Return between 6 and 12 3D parts using ONLY shapes from: box, cylinder, sphere, torus, cone, capsule, dodecahedron.
+3. Position every part harmoniously around the origin [0, 0, 0] with coordinates inside [-1.2, 1.2] and scales inside [0.15, 1.6] so the parts visibly interlock into one recognizable floating 3D sculpture.
+4. Keep the front face (around z = +0.55..0.75) clean so the brand emblem disc can float nicely in front of the core body.
+Return ONLY valid JSON matching the schema.`,
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              finish: { type: Type.STRING },
+              primaryColorHex: { type: Type.STRING },
+              accentColorHex: { type: Type.STRING },
+              glowColorHex: { type: Type.STRING },
+              parts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    shape: { type: Type.STRING },
+                    position: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    rotation: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    scale: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    colorHex: { type: Type.STRING },
+                    metalness: { type: Type.NUMBER },
+                    roughness: { type: Type.NUMBER },
+                    emissiveHex: { type: Type.STRING },
+                    emissiveIntensity: { type: Type.NUMBER },
+                  },
+                  required: ['shape', 'position', 'rotation', 'scale', 'colorHex', 'metalness', 'roughness'],
+                },
+              },
+            },
+            required: [
+              'title',
+              'summary',
+              'finish',
+              'primaryColorHex',
+              'accentColorHex',
+              'glowColorHex',
+              'parts',
+            ],
+          },
+        },
+      });
+
+      const parsed = safeParseModelJson<Record<string, unknown>>(response.text);
+      const blueprint = sanitizeAiBlueprint(parsed);
+      if (!blueprint) {
+        res.status(502).json({
+          error: 'AI could not assemble a valid 3D sculpture from this image. Try again or use 3D Depth Image mode.',
+        });
+        return;
+      }
+
+      res.json({ blueprint, model: 'gemini-4-hydrogen' });
+    } catch (err: unknown) {
+      res.status(502).json({ error: formatGeminiApiError(err) });
+    }
+  });
+
+  // Live competing hunter presence snapshot (real-time WebSocket hub runs on /ws/hunts-presence)
+  app.get('/api/hunts/presence', (req, res) => {
+    const huntId =
+      typeof req.query.huntId === 'string' && req.query.huntId.trim().length > 0
+        ? req.query.huntId.trim().slice(0, 80)
+        : undefined;
+    res.json({
+      hunters: getLiveHuntersSnapshot(huntId),
+      serverTime: Date.now(),
+    });
+  });
+
+  app.post('/api/hunts/assets/glb', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const fileName = String(body.fileName ?? 'brand-model.glb').trim().slice(0, 80);
+      const base64Data = String(body.base64Data ?? '').trim();
+
+      if (!base64Data) {
+        res.status(400).json({ error: 'Missing .glb file payload.' });
+        return;
+      }
+
+      const cleanedBase64 = base64Data.replace(/^data:[^;]+;base64,/i, '');
+      const buffer = Buffer.from(cleanedBase64, 'base64');
+
+      if (buffer.length < 20 || buffer.length > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Custom .glb model must be between 20 bytes and 10 MB.' });
+        return;
+      }
+
+      // Strictly verify binary glTF 2.0 magic header: 0x67 0x6C 0x54 0x46 ("glTF") and version === 2
+      const magic = buffer.toString('ascii', 0, 4);
+      const version = buffer.readUInt32LE(4);
+      if (magic !== 'glTF' || version !== 2) {
+        res.status(400).json({
+          error: 'Invalid 3D model file. Please upload a valid binary glTF 2.0 (.glb) file.',
+        });
+        return;
+      }
+
+      const saved = storeGeoDropGlbAsset({ fileName, buffer });
+      res.status(201).json(saved);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to upload custom .glb model.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/hunts/assets/:assetId', (req, res) => {
+    const assetId = String(req.params.assetId || '').trim();
+    const asset = getGeoDropGlbAsset(assetId);
+    if (!asset) {
+      res.status(404).json({ error: '3D model asset not found or expired.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'model/gltf-binary');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(asset.buffer);
+  });
+
+  app.get('/api/hunts', async (_req, res) => {
+    try {
+      const result = await listPublicGeoHunts();
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load public GeoDrops hunts.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/hunts', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const title = String(body.title ?? '').trim().slice(0, 80);
+      const landmarkName = String(body.landmarkName ?? '').trim().slice(0, 100);
+      const loreHint = String(body.loreHint ?? '').trim().slice(0, 320);
+      const creatorWallet = parseValidSolanaAddress(body.creatorWallet);
+      const huntEscrowPubkey =
+        parseValidSolanaAddress(body.huntEscrowPubkey) || resolveTreasuryConfig().escrowWallet;
+      const fundingTxSignature = String(body.fundingTxSignature ?? '').trim().slice(0, 140);
+      const tokenSymbol = body.tokenSymbol === 'SKR' ? 'SKR' : body.tokenSymbol === 'USDC' ? 'USDC' : null;
+      const totalPoolAmount = Number(body.totalPoolAmount);
+      const totalChests = Math.floor(Number(body.totalChests));
+      const targetLat = Number(body.targetLat);
+      const targetLng = Number(body.targetLng);
+      const radiusRaw = Number(body.radiusMeters);
+      const radiusMeters = radiusRaw === 15 || radiusRaw === 50 ? radiusRaw : radiusRaw === 25 ? 25 : null;
+
+      if (!title || title.length < 3) {
+        res.status(400).json({ error: 'Hunt title must be at least 3 characters.' });
+        return;
+      }
+      if (!landmarkName || landmarkName.length < 2) {
+        res.status(400).json({ error: 'Landmark name is required.' });
+        return;
+      }
+      if (!creatorWallet) {
+        res.status(400).json({ error: 'Valid creatorWallet Solana public key is required.' });
+        return;
+      }
+      if (!huntEscrowPubkey) {
+        res.status(400).json({ error: 'Valid huntEscrowPubkey Solana address is required.' });
+        return;
+      }
+      if (!tokenSymbol) {
+        res.status(400).json({ error: 'tokenSymbol must be SKR or USDC.' });
+        return;
+      }
+      if (!Number.isFinite(totalPoolAmount) || totalPoolAmount < 0.01 || totalPoolAmount > 1_000_000) {
+        res.status(400).json({ error: 'totalPoolAmount must be between 0.01 and 1,000,000.' });
+        return;
+      }
+      if (!Number.isFinite(totalChests) || totalChests < 1 || totalChests > 50) {
+        res.status(400).json({ error: 'totalChests must be an integer between 1 and 50.' });
+        return;
+      }
+      if (
+        !Number.isFinite(targetLat) ||
+        targetLat < -90 ||
+        targetLat > 90 ||
+        !Number.isFinite(targetLng) ||
+        targetLng < -180 ||
+        targetLng > 180
+      ) {
+        res.status(400).json({ error: 'Valid targetLat (-90..90) and targetLng (-180..180) are required.' });
+        return;
+      }
+      if (!radiusMeters) {
+        res.status(400).json({ error: 'radiusMeters must be 15, 25, or 50.' });
+        return;
+      }
+
+      const rawPoly = Array.isArray(body.geofencePolygon) ? body.geofencePolygon : null;
+      const geofencePolygon =
+        rawPoly && rawPoly.length >= 3
+          ? rawPoly
+              .slice(0, 20)
+              .filter(
+                (pt: unknown): pt is { lat: number; lng: number } =>
+                  Boolean(pt) &&
+                  typeof pt === 'object' &&
+                  Number.isFinite(Number((pt as { lat?: unknown }).lat)) &&
+                  Number.isFinite(Number((pt as { lng?: unknown }).lng)) &&
+                  Number((pt as { lat: number }).lat) >= -90 &&
+                  Number((pt as { lat: number }).lat) <= 90 &&
+                  Number((pt as { lng: number }).lng) >= -180 &&
+                  Number((pt as { lng: number }).lng) <= 180
+              )
+              .map((pt: { lat: number; lng: number }) => ({
+                lat: Number(pt.lat),
+                lng: Number(pt.lng),
+              }))
+          : null;
+
+      const arAsset = sanitizeGeoDropArAsset(body.arAsset);
+
+      const created = await createGeoHunt({
+        title,
+        landmarkName,
+        loreHint:
+          loreHint ||
+          `Walk inside the ${radiusMeters}m geofence around ${landmarkName} and unlock the AR treasure chest.`,
+        creatorWallet,
+        huntEscrowPubkey,
+        fundingTxSignature,
+        tokenSymbol,
+        totalPoolAmount,
+        totalChests,
+        targetLat,
+        targetLng,
+        radiusMeters,
+        geofencePolygon: geofencePolygon && geofencePolygon.length >= 3 ? geofencePolygon : null,
+        arAsset,
+        isPublic: true,
+      });
+
+      res.status(201).json(created);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to create GeoDrop hunt.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/hunts/:id/join', async (req, res) => {
+    try {
+      const huntId = String(req.params.id || '').trim();
+      const walletPubkey = parseValidSolanaAddress(req.body?.walletPubkey);
+      if (!huntId) {
+        res.status(400).json({ error: 'Missing hunt ID.' });
+        return;
+      }
+      if (!walletPubkey) {
+        res.status(400).json({ error: 'Valid Solana walletPubkey is required to join a hunt.' });
+        return;
+      }
+
+      const hunt = await joinGeoHunt(huntId, walletPubkey);
+      if (!hunt) {
+        res.status(404).json({ error: 'GeoDrop hunt not found.' });
+        return;
+      }
+      res.json({ hunt });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to join GeoDrop hunt.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/hunts/:id/verify-claim', async (req, res) => {
+    try {
+      const huntId = String(req.params.id || '').trim();
+      const body = req.body ?? {};
+      const hunterPubkey = parseValidSolanaAddress(body.hunterPubkey);
+      const lat = Number(body.lat);
+      const lng = Number(body.lng);
+      const accuracy = Number(body.accuracy);
+      const indoorSimulation = Boolean(body.indoorSimulation);
+
+      if (!huntId) {
+        res.status(400).json({ error: 'Missing hunt ID.' });
+        return;
+      }
+      if (!hunterPubkey) {
+        res.status(400).json({ error: 'Valid hunterPubkey Solana address is required.' });
+        return;
+      }
+      if (
+        !Number.isFinite(lat) ||
+        lat < -90 ||
+        lat > 90 ||
+        !Number.isFinite(lng) ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        res.status(400).json({ error: 'Valid GPS coordinates (lat, lng) are required.' });
+        return;
+      }
+      if (!Number.isFinite(accuracy) || accuracy < 0) {
+        res.status(400).json({ error: 'Valid GPS accuracy in meters is required.' });
+        return;
+      }
+
+      const hunt = await getGeoHuntById(huntId);
+      if (!hunt) {
+        res.status(404).json({ error: 'GeoDrop hunt not found.' });
+        return;
+      }
+      if (hunt.claimsRemaining <= 0) {
+        res.status(409).json({ error: 'All chests for this GeoDrop hunt have been claimed.' });
+        return;
+      }
+      if (hunt.claimedBy.includes(hunterPubkey)) {
+        res.status(409).json({ error: 'This wallet has already unlocked a chest in this hunt.' });
+        return;
+      }
+
+      const distanceMeters = haversineMeters(lat, lng, hunt.targetLat, hunt.targetLng);
+      const insidePolygon =
+        hunt.geofencePolygon && hunt.geofencePolygon.length >= 3
+          ? isPointInsidePolygon(lat, lng, hunt.geofencePolygon)
+          : false;
+      const insideGeofence = distanceMeters <= hunt.radiusMeters || insidePolygon;
+
+      if (!insideGeofence) {
+        res.status(400).json({
+          error: `Outside target geofence (${Math.round(distanceMeters)}m away; move within ${hunt.radiusMeters}m or enter the mapped area).`,
+          distanceMeters: Number(distanceMeters.toFixed(2)),
+          radiusMeters: hunt.radiusMeters,
+        });
+        return;
+      }
+
+      if (!indoorSimulation && accuracy > 25) {
+        res.status(400).json({
+          error: `GPS accuracy too wide (${Math.round(accuracy)}m). Live GeoDrop claims require <= 25m GPS precision.`,
+          accuracyMeters: Math.round(accuracy),
+        });
+        return;
+      }
+
+      const recentBlockhash = await fetchLatestDevnetBlockhashServer();
+      const verifiedAt = Date.now();
+      const attestationExpiresAtSec = Math.floor(verifiedAt / 1000) + 180;
+      const rewardBaseUnits = BigInt(Math.max(1, Math.round(hunt.rewardPerChest * 1_000_000)));
+
+      // Deterministic 80-byte binary message matching programs/actake_escrow/src/geodrop/instructions.rs:
+      // hunt_pda (32B) || hunter_pubkey (32B) || reward_per_chest (u64 LE, 8B) || attestation_expires_at (i64 LE, 8B)
+      const rewardBuf = Buffer.alloc(8);
+      rewardBuf.writeBigUInt64LE(rewardBaseUnits, 0);
+      const expiryBuf = Buffer.alloc(8);
+      expiryBuf.writeBigInt64LE(BigInt(attestationExpiresAtSec), 0);
+      const messageBuf = Buffer.concat([
+        to32BytePubkeyBuffer(hunt.huntEscrowPubkey),
+        to32BytePubkeyBuffer(hunterPubkey),
+        rewardBuf,
+        expiryBuf,
+      ]);
+      const signatureBuf = crypto.sign(null, messageBuf, geoDropOracleKeys.privateKey);
+      const oracleSignature = signatureBuf.toString('hex');
+
+      const hunterKey = new PublicKey(hunterPubkey);
+      const tx = new Transaction({
+        feePayer: hunterKey,
+        recentBlockhash: recentBlockhash as NonNullable<Transaction['recentBlockhash']>,
+      });
+
+      // 1. Native Solana Ed25519 Oracle Attestation Verification Instruction (80-byte Anchor-compatible payload)
+      tx.add(
+        Ed25519Program.createInstructionWithPublicKey({
+          publicKey: geoDropOracleKeys.publicKeyBytes,
+          message: new Uint8Array(messageBuf),
+          signature: new Uint8Array(signatureBuf),
+        })
+      );
+
+      // 2. If custom Anchor actake_escrow Program ID is configured, append real `claim_token_geodrop` CPI
+      //    immediately after Ed25519Program (sysvar::instructions introspection checks current_idx - 1).
+      const configuredProgramRaw = (
+        process.env.ACTAKE_ESCROW_PROGRAM_ID ||
+        process.env.VITE_ACTAKE_ESCROW_PROGRAM_ID ||
+        ''
+      ).trim();
+      const isCustomAnchorProgram =
+        Boolean(configuredProgramRaw) &&
+        configuredProgramRaw !== 'ACTKescrow111111111111111111111111111111111' &&
+        Boolean(parseValidSolanaAddress(configuredProgramRaw));
+
+      if (isCustomAnchorProgram) {
+        try {
+          const programId = new PublicKey(configuredProgramRaw);
+          const huntPda = new PublicKey(hunt.huntEscrowPubkey);
+          const isSkr = hunt.tokenSymbol === 'SKR';
+          const tokenProgramId = new PublicKey(
+            isSkr
+              ? 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+              : 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+          );
+          const mintPk = new PublicKey(
+            isSkr
+              ? process.env.VITE_SKR_MINT?.trim() || 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3'
+              : '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
+          );
+          const ataProgramId = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+          const [vaultPda] = PublicKey.findProgramAddressSync(
+            [Buffer.from('geodrop_vault'), huntPda.toBuffer()],
+            programId
+          );
+          const [claimReceiptPda] = PublicKey.findProgramAddressSync(
+            [Buffer.from('geodrop_claim'), huntPda.toBuffer(), hunterKey.toBuffer()],
+            programId
+          );
+          const [hunterAta] = PublicKey.findProgramAddressSync(
+            [hunterKey.toBuffer(), tokenProgramId.toBuffer(), mintPk.toBuffer()],
+            ataProgramId
+          );
+          const claimDisc = crypto
+            .createHash('sha256')
+            .update('global:claim_token_geodrop')
+            .digest()
+            .subarray(0, 8);
+          const claimData = Buffer.concat([claimDisc, expiryBuf]);
+          const sysvarIx = new PublicKey('Sysvar1nstructions1111111111111111111111111');
+
+          tx.add(
+            new TransactionInstruction({
+              programId,
+              keys: [
+                { pubkey: hunterKey, isSigner: true, isWritable: true },
+                { pubkey: huntPda, isSigner: false, isWritable: true },
+                { pubkey: mintPk, isSigner: false, isWritable: false },
+                { pubkey: vaultPda, isSigner: false, isWritable: true },
+                { pubkey: hunterAta, isSigner: false, isWritable: true },
+                { pubkey: claimReceiptPda, isSigner: false, isWritable: true },
+                { pubkey: sysvarIx, isSigner: false, isWritable: false },
+                { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+                { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+              ],
+              data: claimData,
+            })
+          );
+        } catch {
+          // Fall back to verifiable Memo receipt if huntEscrowPubkey is not a PDA yet
+        }
+      }
+
+      // 3. Verifiable Memo Receipt referencing HuntEscrow + verified distance
+      const memoPayload = JSON.stringify({
+        app: 'actake_geodrops',
+        ix: 'claim_token_geodrop',
+        huntId: hunt.id,
+        escrow: hunt.huntEscrowPubkey,
+        hunter: hunterPubkey,
+        reward: hunt.rewardPerChest,
+        token: hunt.tokenSymbol,
+        distM: Number(distanceMeters.toFixed(1)),
+        accM: Number(accuracy.toFixed(1)),
+        mode: indoorSimulation ? 'indoor_demo' : 'live_gps',
+        exp: attestationExpiresAtSec,
+      });
+
+      tx.add(
+        new TransactionInstruction({
+          programId: MEMO_PROGRAM_ID,
+          keys: [{ pubkey: hunterKey, isSigner: true, isWritable: false }],
+          data: Buffer.from(memoPayload, 'utf8'),
+        })
+      );
+
+      const serializedBytes = await tx.serialize({
+        requireAllSignatures: false,
+        verifySignatures: false,
+      });
+      const serializedTx = Buffer.from(serializedBytes).toString('base64');
+
+      res.json({
+        serializedTx,
+        oracleSignature,
+        oraclePublicKeyHex: geoDropOracleKeys.publicKeyHex,
+        attestationExpiresAt: attestationExpiresAtSec,
+        oracleMessageBytesHex: messageBuf.toString('hex'),
+        distanceMeters: Number(distanceMeters.toFixed(2)),
+        insideGeofence: true,
+        rewardPerChest: hunt.rewardPerChest,
+        tokenSymbol: hunt.tokenSymbol,
+        huntEscrowPubkey: hunt.huntEscrowPubkey,
+        indoorSimulation,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to verify GeoDrop claim.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/hunts/:id/confirm-claim', async (req, res) => {
+    try {
+      const huntId = String(req.params.id || '').trim();
+      const hunterPubkey = parseValidSolanaAddress(req.body?.hunterPubkey);
+      const claimTxSignature = String(req.body?.claimTxSignature ?? '').trim().slice(0, 140);
+      const oracleSignature = String(req.body?.oracleSignature ?? '').trim().slice(0, 200);
+
+      if (!huntId) {
+        res.status(400).json({ error: 'Missing hunt ID.' });
+        return;
+      }
+      if (!hunterPubkey) {
+        res.status(400).json({ error: 'Valid hunterPubkey is required.' });
+        return;
+      }
+      if (!claimTxSignature) {
+        res.status(400).json({ error: 'Missing confirmed transaction signature.' });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: claimTxSignature,
+        allowedSigners: [hunterPubkey],
+        actionLabel: 'GeoDrop claim transaction',
+      });
+      const claimSlotKey = `geodrop:${huntId}:${hunterPubkey}`;
+      assertAndConsumeTxSignature(verifiedTx.signature, claimSlotKey);
+
+      const result = await recordGeoHuntClaim({
+        huntId,
+        hunterPubkey,
+        claimTxSignature: verifiedTx.signature,
+        oracleSignature,
+      });
+
+      if (!result) {
+        res.status(404).json({ error: 'GeoDrop hunt not found.' });
+        return;
+      }
+
+      let payoutTxSignature: string | null = null;
+      let payoutSolscanUrl: string | null = null;
+      let payoutExplorerUrl: string | null = null;
+      let payoutStatus:
+        | 'disbursed'
+        | 'claim_verified_escrow_unconfigured'
+        | 'escrow_insufficient_funds' = 'claim_verified_escrow_unconfigured';
+      let payoutDetail: string | undefined;
+
+      const existingSlot = getExistingClaimSlot(claimSlotKey);
+      if (existingSlot) {
+        payoutTxSignature = existingSlot.payoutTxSignature;
+        payoutStatus = existingSlot.payoutStatus;
+        payoutSolscanUrl = existingSlot.payoutTxSignature
+          ? `https://solscan.io/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+          : null;
+        payoutExplorerUrl = existingSlot.payoutTxSignature
+          ? `https://explorer.solana.com/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+          : null;
+      } else {
+        const disbursement = await disburseEscrowRewardOnChain({
+          recipientPubkey: hunterPubkey,
+          usdAmount: result.hunt.rewardPerChest,
+          tokenSymbol: result.hunt.tokenSymbol,
+          poolId: result.hunt.id,
+          dayIndex: 1,
+          claimTxSignature: verifiedTx.signature,
+        });
+        payoutTxSignature = disbursement.payoutTxSignature;
+        payoutSolscanUrl = disbursement.payoutSolscanUrl;
+        payoutExplorerUrl = disbursement.payoutExplorerUrl;
+        payoutStatus = disbursement.status;
+        payoutDetail = disbursement.detail;
+        markClaimSlotConsumed(claimSlotKey, {
+          claimTxSignature: verifiedTx.signature,
+          payoutTxSignature,
+          payoutStatus,
+        });
+      }
+
+      res.json({
+        hunt: result.hunt,
+        claimTxSignature: verifiedTx.signature,
+        explorerUrl: verifiedTx.explorerUrl,
+        solscanUrl: verifiedTx.solscanUrl,
+        payoutTxSignature,
+        payoutSolscanUrl,
+        payoutExplorerUrl,
+        payoutStatus,
+        payoutDetail,
+        txVerification: verifiedTx,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to finalize GeoDrop claim.';
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(message) ? 400 : 409;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Real-Synced Community Stats, Contestant Leaderboard, and User Hunt/Habit History
+  app.get('/api/stats/summary', async (req, res) => {
+    try {
+      const rawWallet = typeof req.query.wallet === 'string' ? req.query.wallet.trim() : '';
+      const requestedWallet =
+        rawWallet && /^[a-zA-Z0-9_-]{8,64}$/.test(rawWallet) ? rawWallet : null;
+
+      const [poolBundle, huntsBundle, allHuntClaims] = await Promise.all([
+        getAllContestantPoolRecords(),
+        listPublicGeoHunts(),
+        listGeoHuntClaims(),
+      ]);
+
+      const poolMap = new Map(poolBundle.pools.map((p) => [p.id, p]));
+
+      const shortenWallet = (pk: string): string =>
+        pk.length > 12 ? `${pk.slice(0, 4)}...${pk.slice(-4)}` : pk;
+
+      const buildInitials = (name: string, pk: string): string => {
+        const cleaned = name.replace(/[^a-zA-Z0-9\s]/g, ' ').trim();
+        const parts = cleaned.split(/\s+/).filter(Boolean);
+        if (parts.length >= 2) {
+          return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+        }
+        if (cleaned.length >= 2) {
+          return cleaned.slice(0, 2).toUpperCase();
+        }
+        return pk.slice(0, 2).toUpperCase() || 'AC';
+      };
+
+      type MutableContestant = {
+        walletPubkey: string;
+        displayName: string;
+        checkinsCompleted: number;
+        expectedCheckins: number;
+        huntsClaimed: number;
+        huntsJoined: number;
+        activePools: number;
+        streakDays: number;
+        totalEarnedUsd: number;
+        slashedCount: number;
+        lastActiveAt: string | null;
+      };
+
+      const contestantMap = new Map<string, MutableContestant>();
+
+      const getOrCreate = (pk: string, candidateName?: string): MutableContestant => {
+        const existing = contestantMap.get(pk);
+        if (existing) {
+          if (
+            candidateName &&
+            candidateName.trim() &&
+            !candidateName.includes('...') &&
+            existing.displayName.includes('...')
+          ) {
+            existing.displayName = candidateName.trim().slice(0, 36);
+          }
+          return existing;
+        }
+        const cleanName = candidateName?.trim();
+        const created: MutableContestant = {
+          walletPubkey: pk,
+          displayName: cleanName ? cleanName.slice(0, 36) : shortenWallet(pk),
+          checkinsCompleted: 0,
+          expectedCheckins: 0,
+          huntsClaimed: 0,
+          huntsJoined: 0,
+          activePools: 0,
+          streakDays: 0,
+          totalEarnedUsd: 0,
+          slashedCount: 0,
+          lastActiveAt: null,
+        };
+        contestantMap.set(pk, created);
+        return created;
+      };
+
+      const bumpLastActive = (target: MutableContestant, iso: string | null | undefined) => {
+        if (!iso) return;
+        const ts = Date.parse(iso);
+        if (!Number.isFinite(ts)) return;
+        if (!target.lastActiveAt || ts > Date.parse(target.lastActiveAt)) {
+          target.lastActiveAt = new Date(ts).toISOString();
+        }
+      };
+
+      // 1. Aggregate Pool Participants (check-ins, expected days, streaks, slashes)
+      for (const part of poolBundle.participants) {
+        if (!part.userPubkey) continue;
+        const pool = poolMap.get(part.poolId);
+        const entry = getOrCreate(part.userPubkey, part.displayName);
+        entry.checkinsCompleted += Math.max(0, Number(part.checkinsCompleted) || 0);
+        entry.expectedCheckins += Math.max(
+          Math.max(0, Number(part.checkinsCompleted) || 0),
+          Math.max(1, Number(pool?.totalDays) || 7)
+        );
+        entry.activePools += 1;
+        entry.streakDays = Math.max(entry.streakDays, Math.max(0, Number(part.streakDays) || 0));
+        if (part.isSlashed) {
+          entry.slashedCount += 1;
+        }
+        bumpLastActive(entry, part.joinedAt);
+      }
+
+      // 2. Aggregate Verified Check-ins (ensures check-in authors & timestamps are captured)
+      for (const chk of poolBundle.checkins) {
+        if (!chk.userPubkey) continue;
+        const entry = getOrCreate(chk.userPubkey, chk.memberName);
+        bumpLastActive(entry, chk.createdAt);
+      }
+
+      // 3. Aggregate Settled Pool Payouts
+      for (const settlement of poolBundle.settlements) {
+        if (!settlement.userPubkey) continue;
+        const entry = getOrCreate(settlement.userPubkey);
+        entry.totalEarnedUsd = Number(
+          (entry.totalEarnedUsd + Math.max(0, Number(settlement.totalPayout) || 0)).toFixed(2)
+        );
+        bumpLastActive(entry, settlement.settledAt);
+      }
+
+      // 4. Aggregate AR GeoDrops Hunts Joined
+      for (const hunt of huntsBundle.hunts) {
+        const joinedSet = new Set<string>([...hunt.participants, ...hunt.claimedBy]);
+        for (const hunterPk of joinedSet) {
+          if (!hunterPk) continue;
+          const entry = getOrCreate(hunterPk);
+          entry.huntsJoined += 1;
+          bumpLastActive(entry, hunt.createdAt);
+        }
+      }
+
+      // 5. Aggregate AR GeoDrops Hunt Claims (real-synced claimed chests & rewards)
+      const seenClaimKeys = new Set<string>();
+      for (const claim of allHuntClaims) {
+        const dedupeKey = `${claim.huntId}::${claim.hunterPubkey}`;
+        if (seenClaimKeys.has(dedupeKey)) continue;
+        seenClaimKeys.add(dedupeKey);
+        const entry = getOrCreate(claim.hunterPubkey);
+        entry.huntsClaimed += 1;
+        if (entry.huntsJoined < entry.huntsClaimed) {
+          entry.huntsJoined = entry.huntsClaimed;
+        }
+        entry.totalEarnedUsd = Number(
+          (entry.totalEarnedUsd + Math.max(0, Number(claim.rewardAmount) || 0)).toFixed(2)
+        );
+        entry.streakDays = Math.max(entry.streakDays, 1);
+        bumpLastActive(entry, claim.claimedAt);
+      }
+
+      // Ensure connected wallet is present even if brand new
+      if (requestedWallet && !contestantMap.has(requestedWallet)) {
+        getOrCreate(requestedWallet);
+      }
+
+      const rankedContestants = Array.from(contestantMap.values())
+        .map((c) => {
+          const completedUnits = c.checkinsCompleted + c.huntsClaimed;
+          const expectedUnits = Math.max(completedUnits, c.expectedCheckins + c.huntsJoined);
+          const completionPct =
+            expectedUnits > 0
+              ? Math.max(0, Math.min(100, Math.round((completedUnits / expectedUnits) * 100)))
+              : 0;
+          return {
+            walletPubkey: c.walletPubkey,
+            displayName: c.displayName,
+            initials: buildInitials(c.displayName, c.walletPubkey),
+            isCurrentUser: Boolean(requestedWallet && c.walletPubkey === requestedWallet),
+            rank: 0,
+            completionPct,
+            checkinsCompleted: c.checkinsCompleted,
+            expectedCheckins: c.expectedCheckins,
+            huntsClaimed: c.huntsClaimed,
+            huntsJoined: c.huntsJoined,
+            activePools: c.activePools,
+            streakDays: c.streakDays,
+            totalEarnedUsd: Number(c.totalEarnedUsd.toFixed(2)),
+            slashedCount: c.slashedCount,
+            lastActiveAt: c.lastActiveAt,
+          };
+        })
+        .sort((a, b) => {
+          if (b.completionPct !== a.completionPct) return b.completionPct - a.completionPct;
+          const bTotal = b.checkinsCompleted + b.huntsClaimed;
+          const aTotal = a.checkinsCompleted + a.huntsClaimed;
+          if (bTotal !== aTotal) return bTotal - aTotal;
+          if (b.totalEarnedUsd !== a.totalEarnedUsd) return b.totalEarnedUsd - a.totalEarnedUsd;
+          if (b.streakDays !== a.streakDays) return b.streakDays - a.streakDays;
+          return a.displayName.localeCompare(b.displayName);
+        })
+        .map((c, idx) => ({ ...c, rank: idx + 1 }));
+
+      const activeContestants = rankedContestants.filter(
+        (c) => c.checkinsCompleted > 0 || c.huntsClaimed > 0 || c.activePools > 0 || c.huntsJoined > 0
+      );
+      const averageCompletionPct =
+        activeContestants.length > 0
+          ? Math.round(
+              activeContestants.reduce((acc, c) => acc + c.completionPct, 0) /
+                activeContestants.length
+            )
+          : 0;
+
+      const userContestant = requestedWallet
+        ? rankedContestants.find((c) => c.walletPubkey === requestedWallet) || null
+        : null;
+
+      const userHuntClaims = requestedWallet
+        ? allHuntClaims.filter((c) => c.hunterPubkey === requestedWallet)
+        : [];
+      const huntRewardsTotal = Number(
+        userHuntClaims.reduce((acc, c) => acc + c.rewardAmount, 0).toFixed(2)
+      );
+
+      const userServerCheckins = requestedWallet
+        ? poolBundle.checkins
+            .filter((chk) => chk.userPubkey === requestedWallet)
+            .map((chk) => ({
+              id: chk.id,
+              poolId: chk.poolId,
+              poolTitle: chk.poolTitle || poolMap.get(chk.poolId)?.title || 'Actake Pool',
+              userPubkey: chk.userPubkey,
+              tokenSymbol: (chk.tokenSymbol === 'SKR' ? 'SKR' : 'USDC') as 'USDC' | 'SKR',
+              detectedItem: chk.targetPrompt || chk.missionType || 'Verified Habit Proof',
+              confidence: chk.confidence,
+              txSignature: chk.txSignature,
+              createdAt: chk.createdAt,
+            }))
+        : [];
+
+      const userServerSettlements = requestedWallet
+        ? poolBundle.settlements
+            .filter((s) => s.userPubkey === requestedWallet)
+            .map((s) => ({
+              id: s.id,
+              poolId: s.poolId,
+              poolTitle: poolMap.get(s.poolId)?.title || 'Actake Pool',
+              userPubkey: s.userPubkey,
+              tokenSymbol: (s.tokenSymbol === 'SKR' ? 'SKR' : 'USDC') as 'USDC' | 'SKR',
+              principalAmount: s.principalAmount,
+              slashedBonus: s.slashedBonus,
+              protocolFee: s.protocolFee,
+              totalPayout: s.totalPayout,
+              txSignature: s.txSignature,
+              settledAt: s.settledAt,
+            }))
+        : [];
+
+      res.json({
+        storageMode:
+          poolBundle.storageMode === 'supabase' || huntsBundle.storageMode === 'supabase'
+            ? 'supabase'
+            : 'memory',
+        syncedAt: new Date().toISOString(),
+        totalContestants: rankedContestants.length,
+        averageCompletionPct,
+        contestants: rankedContestants,
+        userStats: {
+          walletPubkey: requestedWallet,
+          rank: userContestant?.rank ?? null,
+          completionPct: userContestant?.completionPct ?? 0,
+          checkinsCompleted: userContestant?.checkinsCompleted ?? 0,
+          huntsClaimed: userContestant?.huntsClaimed ?? userHuntClaims.length,
+          huntsJoined: userContestant?.huntsJoined ?? userHuntClaims.length,
+          huntRewardsTotal,
+          activePools: userContestant?.activePools ?? 0,
+          streakDays: userContestant?.streakDays ?? 0,
+        },
+        userHuntClaims,
+        userServerCheckins,
+        userServerSettlements,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to sync community stats.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // ADDITIVE MODULE ROUTES: Modular Accountability Pools (Steps, Gym, Study)
+  // Isolated under /api/step-stake/* — zero modifications to existing routes.
+  // ---------------------------------------------------------------------------
+  const isValidWalletStr = (val: unknown): val is string =>
+    typeof val === 'string' && /^[1-9A-HJ-NP-Za-km-z]{20,64}$/.test(val.trim());
+
+  const isValidSigStr = (val: unknown): val is string =>
+    typeof val === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(val.trim());
+
+  const isValidSha256Hex = (val: unknown): val is string =>
+    typeof val === 'string' && /^[a-fA-F0-9]{64}$/.test(val.trim());
+
+  app.get('/api/step-stake/pools', (req, res) => {
+    try {
+      const catParam = req.query.category;
+      let category: AccountabilityTrackCategory | undefined;
+      if (catParam === '0' || catParam === '1' || catParam === '2') {
+        category = Number(catParam) as AccountabilityTrackCategory;
+      }
+      const viewerPubkey =
+        typeof req.query.viewer === 'string' ? req.query.viewer.trim() : null;
+      const visRaw = typeof req.query.visibility === 'string' ? req.query.visibility.trim() : '';
+      const visibility: 'all' | StepStakeVisibility =
+        visRaw === 'solo' || visRaw === 'community' ? visRaw : 'all';
+
+      const pools = listStepStakePools({
+        category,
+        viewerPubkey,
+        visibility,
+      });
+      res.json({ pools });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load accountability pools.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/step-stake/pools/:poolId', (req, res) => {
+    const pool = getStepStakePoolById(String(req.params.poolId || '').trim());
+    if (!pool) {
+      res.status(404).json({ error: 'Accountability pool not found.' });
+      return;
+    }
+    const viewer = typeof req.query.viewer === 'string' ? req.query.viewer.trim() : '';
+    if (pool.visibility === 'solo' && viewer !== pool.creatorPubkey) {
+      res.status(403).json({
+        error: 'This is a private Solo Track Pool. Connect the creator wallet to view it.',
+      });
+      return;
+    }
+    res.json({ pool });
+  });
+
+  app.post('/api/step-stake/pools', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const title = String(body.title ?? '').trim().slice(0, 72);
+      const creatorPubkey = String(body.creatorPubkey ?? '').trim();
+      const category = Number(body.category);
+      const visibility: StepStakeVisibility =
+        body.visibility === 'community' ? 'community' : 'solo';
+      const tokenSymbol = body.tokenSymbol === 'SKR' ? 'SKR' : 'USDC';
+      const stakeAmount = Number(body.stakeAmount);
+      const targetMetric = Number(body.targetMetric);
+      const durationDays = Number(body.durationDays);
+      const skrMultiplierBps =
+        tokenSymbol === 'SKR'
+          ? Math.max(10000, Math.min(25000, Number(body.skrMultiplierBps) || 12000))
+          : 10000;
+      const poolNumericId = Math.max(1, Math.floor(Number(body.poolNumericId) || Date.now()));
+      const poolPda = String(body.poolPda ?? '').trim();
+      const vaultPda = String(body.vaultPda ?? '').trim();
+      const createTxSignature = String(body.createTxSignature ?? '').trim();
+      const onchainMode = body.onchainMode === 'anchor-cpi' ? 'anchor-cpi' : 'devnet-spl-memo';
+
+      if (title.length < 3) {
+        res.status(400).json({ error: 'Pool title must be at least 3 characters.' });
+        return;
+      }
+      if (!isValidWalletStr(creatorPubkey)) {
+        res.status(400).json({ error: 'Valid Solana creator wallet address is required.' });
+        return;
+      }
+      if (category !== 0 && category !== 1 && category !== 2) {
+        res.status(400).json({ error: 'Category must be 0 (Steps), 1 (Gym), or 2 (Study).' });
+        return;
+      }
+      if (!Number.isFinite(stakeAmount) || stakeAmount < 1 || stakeAmount > 1_000_000) {
+        res.status(400).json({ error: 'Stake amount must be at least $1.' });
+        return;
+      }
+      if (!Number.isFinite(targetMetric) || targetMetric < 1 || targetMetric > 100000) {
+        res.status(400).json({ error: 'Target metric must be a positive number.' });
+        return;
+      }
+      if (!Number.isFinite(durationDays) || durationDays < 1 || durationDays > 365) {
+        res.status(400).json({ error: 'Duration must be between 1 and 365 days.' });
+        return;
+      }
+      if (!isValidSigStr(createTxSignature)) {
+        res.status(400).json({ error: 'Valid on-chain transaction signature is required.' });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: createTxSignature,
+        allowedSigners: [creatorPubkey],
+        actionLabel: 'Track Pool creation transaction',
+      });
+      assertAndConsumeTxSignature(
+        verifiedTx.signature,
+        `stepstake:create:${creatorPubkey}:${poolNumericId}`
+      );
+
+      const gymLat =
+        body.gymLat !== null && body.gymLat !== undefined && Number.isFinite(Number(body.gymLat))
+          ? Number(body.gymLat)
+          : null;
+      const gymLng =
+        body.gymLng !== null && body.gymLng !== undefined && Number.isFinite(Number(body.gymLng))
+          ? Number(body.gymLng)
+          : null;
+      const gymLocationName =
+        typeof body.gymLocationName === 'string' ? body.gymLocationName.trim().slice(0, 80) : null;
+      const creatorSessionDelegate = isValidWalletStr(body.creatorSessionDelegate)
+        ? body.creatorSessionDelegate.trim()
+        : null;
+
+      const pool = createStepStakePoolRecord({
+        title,
+        visibility,
+        creatorPubkey,
+        creatorDisplayName:
+          typeof body.creatorDisplayName === 'string'
+            ? body.creatorDisplayName.trim().slice(0, 32)
+            : undefined,
+        category: category as AccountabilityTrackCategory,
+        tokenSymbol,
+        stakeAmount,
+        targetMetric,
+        durationDays: Math.round(durationDays),
+        skrMultiplierBps,
+        gymLocationName,
+        gymLat,
+        gymLng,
+        poolNumericId,
+        poolPda: isValidWalletStr(poolPda) ? poolPda : creatorPubkey,
+        vaultPda: isValidWalletStr(vaultPda) ? vaultPda : creatorPubkey,
+        createTxSignature: verifiedTx.signature,
+        onchainMode,
+        autoJoinCreator: body.autoJoinCreator !== false,
+        creatorSessionDelegate,
+      });
+
+      res.status(201).json({ pool, txVerification: verifiedTx });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to create accountability pool.';
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/step-stake/pools/:poolId/join', async (req, res) => {
+    try {
+      const poolId = String(req.params.poolId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const walletPubkey = String(body.walletPubkey ?? '').trim();
+      const stakeTxSignature = String(body.stakeTxSignature ?? '').trim();
+      const displayName =
+        typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 32) : undefined;
+      const sessionDelegatePubkey = isValidWalletStr(body.sessionDelegatePubkey)
+        ? body.sessionDelegatePubkey.trim()
+        : null;
+
+      if (!isValidWalletStr(walletPubkey)) {
+        res.status(400).json({ error: 'Valid participant wallet address is required.' });
+        return;
+      }
+      if (!isValidSigStr(stakeTxSignature)) {
+        res.status(400).json({ error: 'Valid stake transaction signature is required.' });
+        return;
+      }
+
+      const existing = getStepStakePoolById(poolId);
+      if (!existing) {
+        res.status(404).json({ error: 'Accountability pool not found.' });
+        return;
+      }
+      if (existing.visibility === 'solo' && existing.creatorPubkey !== walletPubkey) {
+        res.status(403).json({
+          error: 'This is a private Solo Track Pool. Only the creator can participate.',
+        });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: stakeTxSignature,
+        allowedSigners: [walletPubkey],
+        actionLabel: 'Track Pool join stake transaction',
+      });
+      assertAndConsumeTxSignature(verifiedTx.signature, `stepstake:join:${poolId}:${walletPubkey}`);
+
+      const pool = joinStepStakePoolRecord({
+        poolId,
+        walletPubkey,
+        displayName,
+        stakeTxSignature: verifiedTx.signature,
+        sessionDelegatePubkey,
+      });
+      if (!pool) {
+        res.status(404).json({ error: 'Accountability pool not found.' });
+        return;
+      }
+      res.json({ pool, txVerification: verifiedTx });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to join accountability pool.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/step-stake/pools/:poolId/checkin', async (req, res) => {
+    try {
+      const poolId = String(req.params.poolId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const walletPubkey = String(body.walletPubkey ?? '').trim();
+      const dayIndex = Number(body.dayIndex);
+      const metricAchieved = Number(body.metricAchieved);
+      const proofHash = String(body.proofHash ?? '').trim();
+      const txSignature = String(body.txSignature ?? '').trim();
+      const onchainMode = body.onchainMode === 'anchor-cpi' ? 'anchor-cpi' : 'devnet-spl-memo';
+
+      if (!isValidWalletStr(walletPubkey)) {
+        res.status(400).json({ error: 'Valid walletPubkey is required.' });
+        return;
+      }
+      if (!Number.isInteger(dayIndex) || dayIndex < 1 || dayIndex > 365) {
+        res.status(400).json({ error: 'Valid dayIndex (1–365) is required.' });
+        return;
+      }
+      if (!Number.isFinite(metricAchieved) || metricAchieved <= 0) {
+        res.status(400).json({ error: 'Valid metricAchieved is required.' });
+        return;
+      }
+      if (!isValidSha256Hex(proofHash)) {
+        res.status(400).json({ error: 'Valid 64-character SHA-256 proofHash is required.' });
+        return;
+      }
+      if (!isValidSigStr(txSignature)) {
+        res.status(400).json({ error: 'Valid Solana transaction signature is required.' });
+        return;
+      }
+
+      const poolObj = getStepStakePoolById(poolId);
+      const participantObj = poolObj?.participants.find((p) => p.walletPubkey === walletPubkey);
+      const allowedSigners = [walletPubkey];
+      if (participantObj?.sessionDelegatePubkey) {
+        allowedSigners.push(participantObj.sessionDelegatePubkey);
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: txSignature,
+        allowedSigners,
+        actionLabel: 'Track Pool daily check-in transaction',
+      });
+      assertAndConsumeTxSignature(
+        verifiedTx.signature,
+        `stepstake:checkin:${poolId}:${walletPubkey}:${dayIndex}`
+      );
+
+      const result = recordStepStakeDailyCheckin({
+        poolId,
+        walletPubkey,
+        dayIndex,
+        metricAchieved,
+        proofHash,
+        txSignature: verifiedTx.signature,
+        onchainMode,
+        signedBySessionDelegate: Boolean(body.signedBySessionDelegate),
+      });
+      res.json({ ...result, txVerification: verifiedTx });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to record daily check-in.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/step-stake/pools/:poolId/slash', async (req, res) => {
+    try {
+      const poolId = String(req.params.poolId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const targetWalletPubkey = String(body.targetWalletPubkey ?? '').trim();
+      const dayIndex = Number(body.dayIndex);
+      const slashTxSignature = String(body.slashTxSignature ?? '').trim();
+
+      if (!isValidWalletStr(targetWalletPubkey)) {
+        res.status(400).json({ error: 'Valid targetWalletPubkey is required.' });
+        return;
+      }
+      if (!Number.isInteger(dayIndex) || dayIndex < 1 || dayIndex > 365) {
+        res.status(400).json({ error: 'Valid missed dayIndex (1–365) is required.' });
+        return;
+      }
+      if (!isValidSigStr(slashTxSignature)) {
+        res.status(400).json({ error: 'Valid slash transaction signature is required.' });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: slashTxSignature,
+        actionLabel: 'Track Pool slash transaction',
+      });
+      assertAndConsumeTxSignature(
+        verifiedTx.signature,
+        `stepstake:slash:${poolId}:${targetWalletPubkey}:${dayIndex}`
+      );
+
+      const pool = markStepStakeQuitterSlashed({
+        poolId,
+        targetWalletPubkey,
+        dayIndex,
+        slashTxSignature: verifiedTx.signature,
+      });
+      res.json({ pool, txVerification: verifiedTx });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to slash participant.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/step-stake/pools/:poolId/claim', async (req, res) => {
+    try {
+      const poolId = String(req.params.poolId || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const walletPubkey = String(body.walletPubkey ?? '').trim();
+      const claimTxSignature = String(body.claimTxSignature ?? '').trim();
+      const requestedDayIndex =
+        typeof body.dayIndex === 'number' && Number.isInteger(body.dayIndex)
+          ? body.dayIndex
+          : undefined;
+
+      if (!isValidWalletStr(walletPubkey)) {
+        res.status(400).json({ error: 'Valid walletPubkey is required.' });
+        return;
+      }
+      if (!isValidSigStr(claimTxSignature)) {
+        res.status(400).json({ error: 'Valid claim transaction signature is required.' });
+        return;
+      }
+
+      // Compute authoritative quote first before verifying & disbursing
+      const quote = computeStepStakeClaimQuote({
+        poolId,
+        walletPubkey,
+        requestedDayIndex,
+      });
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: claimTxSignature,
+        allowedSigners: [walletPubkey],
+        actionLabel: 'Track Pool reward claim transaction',
+      });
+
+      const claimSlotKey = `stepstake:${poolId}:${walletPubkey}:${quote.dayIndex}`;
+      assertAndConsumeTxSignature(verifiedTx.signature, claimSlotKey);
+
+      let payoutTxSignature: string | null = null;
+      let payoutSolscanUrl: string | null = null;
+      let payoutExplorerUrl: string | null = null;
+      let payoutStatus:
+        | 'disbursed'
+        | 'claim_verified_escrow_unconfigured'
+        | 'escrow_insufficient_funds' = 'claim_verified_escrow_unconfigured';
+      let payoutDetail: string | undefined;
+
+      const existingSlot = getExistingClaimSlot(claimSlotKey);
+      if (existingSlot) {
+        payoutTxSignature = existingSlot.payoutTxSignature;
+        payoutStatus = existingSlot.payoutStatus;
+        payoutSolscanUrl = existingSlot.payoutTxSignature
+          ? `https://solscan.io/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+          : null;
+        payoutExplorerUrl = existingSlot.payoutTxSignature
+          ? `https://explorer.solana.com/tx/${encodeURIComponent(existingSlot.payoutTxSignature)}?cluster=devnet`
+          : null;
+      } else {
+        const disbursement = await disburseEscrowRewardOnChain({
+          recipientPubkey: walletPubkey,
+          usdAmount: quote.payout,
+          tokenSymbol: quote.pool.tokenSymbol,
+          poolId,
+          dayIndex: quote.dayIndex,
+          claimTxSignature: verifiedTx.signature,
+        });
+        payoutTxSignature = disbursement.payoutTxSignature;
+        payoutSolscanUrl = disbursement.payoutSolscanUrl;
+        payoutExplorerUrl = disbursement.payoutExplorerUrl;
+        payoutStatus = disbursement.status;
+        payoutDetail = disbursement.detail;
+        markClaimSlotConsumed(claimSlotKey, {
+          claimTxSignature: verifiedTx.signature,
+          payoutTxSignature,
+          payoutStatus,
+        });
+      }
+
+      const result = settleAndClaimStepStakeRecord({
+        poolId,
+        walletPubkey,
+        claimTxSignature: verifiedTx.signature,
+        claimSolscanUrl: verifiedTx.solscanUrl,
+        dayIndex: quote.dayIndex,
+        payoutTxSignature,
+        payoutSolscanUrl,
+        payoutStatus,
+        payoutDetail,
+      });
+
+      res.json({
+        ...result,
+        claimTxSignature: verifiedTx.signature,
+        claimSolscanUrl: verifiedTx.solscanUrl,
+        payoutTxSignature,
+        payoutSolscanUrl,
+        payoutExplorerUrl,
+        payoutStatus,
+        payoutDetail,
+        txVerification: verifiedTx,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to claim payout.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // ============================================================================
+  // UNIQUE USER PROFILE / ONBOARDING USERNAME ENDPOINTS
+  // ============================================================================
+  app.get('/api/profile/check', (req, res) => {
+    const rawUsername = typeof req.query.username === 'string' ? req.query.username : '';
+    const walletPubkey =
+      typeof req.query.walletPubkey === 'string' ? req.query.walletPubkey : undefined;
+    const result = checkUsernameAvailability(rawUsername, walletPubkey);
+    res.json(result);
+  });
+
+  app.get('/api/profile/:walletPubkey', (req, res) => {
+    const walletPubkey = String(req.params.walletPubkey || '').trim();
+    if (!walletPubkey) {
+      res.status(400).json({ error: 'walletPubkey is required.' });
+      return;
+    }
+    const profile = getUserProfileByWallet(walletPubkey);
+    res.json({ profile });
+  });
+
+  app.post('/api/profile/username', (req, res) => {
+    try {
+      const { walletPubkey, username } = req.body ?? {};
+      if (!walletPubkey || !username) {
+        res.status(400).json({ error: 'walletPubkey and username are required.' });
+        return;
+      }
+      const profile = claimOrUpdateUsername({
+        walletPubkey: String(walletPubkey),
+        username: String(username),
+      });
+      res.json({ profile });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save username.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   // Ensure unmatched /api/* routes always return JSON (never Vite/SPA <!doctype html>)
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
@@ -2803,9 +4548,12 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  attachHuntPresenceWebSocket(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `Actake server running on http://0.0.0.0:${PORT} (storage: ${isSupabaseActive() ? 'supabase' : 'memory'})`
+      `Actake server running on http://0.0.0.0:${PORT} (storage: ${isSupabaseActive() ? 'supabase' : 'memory'}, ws: /ws/hunts-presence)`
     );
   });
 }

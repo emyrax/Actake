@@ -8,17 +8,16 @@ import {
   Settings,
   Wallet,
 } from 'lucide-react';
+import { Transaction } from '@solana/web3.js';
 import {
   AlarmSettings,
   AppTab,
   CelebrationReceipt,
   DevnetSyncState,
   DiscoveredWalletOption,
-  GeoHuntZone,
   GlobalActivitySummary,
   HabitCategory,
   HistoryEntry,
-  PoolTractionSummary,
   RandomizedTargetPrompt,
   SquadPool,
   StakeCommitment,
@@ -27,6 +26,7 @@ import {
   VerificationResult,
   WalletSession,
 } from './types/actake';
+import { VerifyGeoDropClaimResponse } from './types/geodrops';
 import {
   clearWalletSession,
   connectWalletWithSiws,
@@ -44,6 +44,7 @@ import {
   buildDevnetSolscanTxUrl,
   buildSquadBlinkUrl,
   buildSquadLobbyUrl,
+  CONFIGURED_CLIENT_ESCROW_WALLET,
   CONFIGURED_CLIENT_TREASURY_WALLET,
   deriveEscrowPoolPda,
   fetchDevnetTelemetry,
@@ -66,8 +67,14 @@ import {
 } from './data/localStore';
 import { alarmAudio } from './utils/alarmAudio';
 import { formatClockTime12h } from './utils/timeUtils';
-import { derivePoolInviteCode, parsePoolInviteInput } from './utils/poolLinks';
 import { safeFetchJson } from './utils/safeFetchJson';
+import {
+  calculateDailyPayoutBreakdown,
+  clampRecurringDays,
+  formatScheduleLabel,
+  RecurrenceCadence,
+  StakeVisibility,
+} from './utils/stakePayouts';
 import { BrandMark } from './components/BrandMark';
 import { ActakeLandingPage } from './components/landing/ActakeLandingPage';
 import { HomeView } from './components/HomeView';
@@ -82,25 +89,33 @@ import { CelebrationView } from './components/CelebrationView';
 import { AlarmSettingsModal } from './components/AlarmSettingsModal';
 import { WalletSheet } from './components/WalletSheet';
 import { PollarModal } from './components/PollarModal';
-import { LobbyPool, SquadLobbyView } from './components/SquadLobbyView';
+import { SquadLobbyView } from './components/SquadLobbyView';
 import { ReadinessDrawer } from './components/ReadinessDrawer';
 import { MascotLoader } from './components/MascotDisplay';
 import { ToastHost, ToastMessage, ToastTone } from './components/UiPrimitives';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
-function readInitialPoolTargetFromUrl(): string | null {
+function readPoolIdFromPathname(): string | null {
   if (typeof window === 'undefined') return null;
-  const pathMatch = window.location.pathname.match(/^\/squad\/([^/]+)\/?$/);
-  if (pathMatch?.[1]) {
-    return decodeURIComponent(pathMatch[1]);
-  }
+  const match = window.location.pathname.match(/^\/squad\/([^/]+)\/?$/);
+  if (match) return decodeURIComponent(match[1]);
   const params = new URLSearchParams(window.location.search);
-  const queryTarget =
-    params.get('code') || params.get('pool') || params.get('invite');
-  if (queryTarget) {
-    const parsed = parsePoolInviteInput(queryTarget);
-    return parsed?.token || queryTarget.trim();
-  }
-  return null;
+  const queryPool = params.get('pool')?.trim();
+  return queryPool || null;
+}
+
+function readHuntIdFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/hunts\/([^/]+)\/?$/i);
+  if (match) return decodeURIComponent(match[1]);
+  const params = new URLSearchParams(window.location.search);
+  const queryHunt = params.get('hunt')?.trim();
+  return queryHunt || null;
+}
+
+function isHuntsPathname(): boolean {
+  if (typeof window === 'undefined') return false;
+  return /^\/hunts(\/[^/]+)?\/?$/i.test(window.location.pathname) || Boolean(readHuntIdFromLocation());
 }
 
 const NAV_ITEMS: Array<{
@@ -134,15 +149,18 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, []);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [activeTab, setActiveTab] = useState<AppTab>(() => (isHuntsPathname() ? 'hunts' : 'home'));
   const [pendingExplorePreset, setPendingExplorePreset] = useState<ExploreHabitPreset | null>(null);
+  const [pendingCreateVisibility, setPendingCreateVisibility] = useState<StakeVisibility | null>(null);
   const [activeLobbyPoolId, setActiveLobbyPoolId] = useState<string | null>(() =>
-    readInitialPoolTargetFromUrl()
+    readPoolIdFromPathname()
+  );
+  const [activeHuntId, setActiveHuntId] = useState<string | null>(() =>
+    readHuntIdFromLocation()
   );
   const [globalActivity, setGlobalActivity] = useState<GlobalActivitySummary | null>(null);
   const [globalActivityLoading, setGlobalActivityLoading] = useState<boolean>(true);
   const [globalActivityError, setGlobalActivityError] = useState<string | null>(null);
-  const [tractionByPoolId, setTractionByPoolId] = useState<Record<string, PoolTractionSummary>>({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [userData, setUserData] = useState<PersistedUserData | null>(() =>
@@ -324,10 +342,15 @@ export default function App() {
     activePollarAddress,
   ]);
 
-  // Sync browser back/forward navigation for /squad/:poolId and ?code=... URLs
+  // Sync browser back/forward navigation for /squad/:poolId and /hunts URLs
   useEffect(() => {
     const onPopState = () => {
-      setActiveLobbyPoolId(readInitialPoolTargetFromUrl());
+      setActiveLobbyPoolId(readPoolIdFromPathname());
+      const nextHunt = readHuntIdFromLocation();
+      setActiveHuntId(nextHunt);
+      if (isHuntsPathname()) {
+        setActiveTab('hunts');
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -383,6 +406,20 @@ export default function App() {
     }
   }, []);
 
+  const navigateToHunt = useCallback((huntId?: string) => {
+    setActiveLobbyPoolId(null);
+    setActiveTab('hunts');
+    const cleanId = huntId?.trim() || null;
+    setActiveHuntId(cleanId);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(
+        {},
+        '',
+        cleanId ? `/hunts?hunt=${encodeURIComponent(cleanId)}` : '/hunts'
+      );
+    }
+  }, []);
+
   const exitSquadLobby = useCallback(() => {
     setActiveLobbyPoolId(null);
     setActiveTab('squads');
@@ -411,194 +448,6 @@ export default function App() {
       });
     },
     [wallet]
-  );
-
-  const joinedPoolIdsKey = useMemo(() => {
-    if (!userData) return '';
-    return Array.from(
-      new Set(
-        userData.stakes
-          .map((s) => s.poolId)
-          .filter((id): id is string => Boolean(id))
-      )
-    )
-      .sort()
-      .join(',');
-  }, [userData?.stakes]);
-
-  const refreshPoolTractions = useCallback(async (idsCsv: string) => {
-    if (!idsCsv) return;
-    try {
-      const resp = await fetch(`/api/pools/traction?ids=${encodeURIComponent(idsCsv)}`);
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (data?.tractionByPoolId && typeof data.tractionByPoolId === 'object') {
-        setTractionByPoolId((prev) => ({
-          ...prev,
-          ...data.tractionByPoolId,
-        }));
-      }
-    } catch {
-      // non-fatal
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!wallet || !joinedPoolIdsKey) return;
-    void refreshPoolTractions(joinedPoolIdsKey);
-  }, [wallet?.publicKey, joinedPoolIdsKey, refreshPoolTractions]);
-
-  const handlePoolJoined = useCallback(
-    (payload: {
-      pool: LobbyPool;
-      traction?: PoolTractionSummary;
-      txSignature: string;
-      broadcastedOnChain: boolean;
-      explorerUrl?: string;
-      solscanUrl?: string;
-    }) => {
-      if (!wallet) return;
-      const { pool, traction, txSignature, broadcastedOnChain, explorerUrl, solscanUrl } = payload;
-      const inviteCode = pool.inviteCode || derivePoolInviteCode(pool.id, pool.title);
-      const tokenCfg = TOKEN_CONFIGS[pool.tokenSymbol];
-      const timeLabel = formatClockTime12h(pool.alarmHour, pool.alarmMinute).full;
-
-      if (traction) {
-        setTractionByPoolId((prev) => ({
-          ...prev,
-          [pool.id]: traction,
-        }));
-      }
-
-      updateUserData((prev) => {
-        const alreadyActive = prev.stakes.some(
-          (s) => s.poolId === pool.id && (s.status === 'locked' || s.status === 'verified')
-        );
-
-        const nextStakes = alreadyActive
-          ? prev.stakes.map((s) =>
-              s.poolId === pool.id
-                ? {
-                    ...s,
-                    inviteCode,
-                    squadName: pool.title,
-                    totalDays: pool.totalDays,
-                    alarmHour: pool.alarmHour,
-                    alarmMinute: pool.alarmMinute,
-                  }
-                : s
-            )
-          : [
-              {
-                id: `pool-${pool.id}-${Date.now()}`,
-                poolId: pool.id,
-                inviteCode,
-                categoryId: pool.categoryId || 'morning_wakeup',
-                categoryName: pool.title,
-                environmentHint:
-                  pool.environmentHint || 'Daily randomized household or gym proof',
-                frequencyLabel: `${pool.totalDays}-Day Team Pool`,
-                amount: pool.stakeAmount,
-                token: pool.tokenSymbol,
-                protocolFeePct: tokenCfg.protocolFeePct,
-                alarmHour: pool.alarmHour,
-                alarmMinute: pool.alarmMinute,
-                alarmSound: prev.alarmSettings.selectedSound,
-                totalDays: pool.totalDays,
-                escrowPda: pool.poolPubkey,
-                escrowWallet: treasuryConfig?.escrowWallet || undefined,
-                treasuryWallet:
-                  treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET || undefined,
-                joinTxSignature: txSignature,
-                paidVia: (wallet.connectionKind === 'pollar' ? 'pollar' : 'solana-tx') as
-                  | 'pollar'
-                  | 'solana-tx',
-                onchainConfirmed: broadcastedOnChain,
-                explorerUrl,
-                solscanUrl,
-                recentBlockhash:
-                  devnet.blockhash || 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
-                createdAt: Date.now(),
-                status: 'locked' as const,
-                squadName: pool.title,
-                slashedBonusEstimate: Number(
-                  Math.max(
-                    pool.stakeAmount * 0.2,
-                    pool.slashedPotAvailable / Math.max(1, pool.participantCount)
-                  ).toFixed(2)
-                ),
-              },
-              ...prev.stakes,
-            ];
-
-        const hasSquad = prev.squads.some((sq) => sq.id === pool.id);
-        const nextSquads = hasSquad
-          ? prev.squads.map((sq) =>
-              sq.id === pool.id
-                ? {
-                    ...sq,
-                    inviteCode,
-                    memberCount: Math.max(sq.memberCount, pool.participantCount),
-                    totalPot: Math.max(sq.totalPot, pool.totalStaked),
-                    slashedPot: Math.max(sq.slashedPot, pool.slashedPotAvailable),
-                  }
-                : sq
-            )
-          : [
-              {
-                id: pool.id,
-                inviteCode,
-                name: pool.title,
-                categoryLabel: `Team Pool · ${pool.totalDays}-Day Cycle`,
-                durationDays: pool.totalDays,
-                alarmTimeLabel: timeLabel,
-                alarmHour: pool.alarmHour,
-                alarmMinute: pool.alarmMinute,
-                stakeAmount: pool.stakeAmount,
-                token: pool.tokenSymbol,
-                memberCount: pool.participantCount,
-                checkedInPct: traction?.checkedInPct ?? 0,
-                totalPot: pool.totalStaked,
-                slashedPot: pool.slashedPotAvailable,
-                blinkUrl: buildSquadBlinkUrl({
-                  poolId: pool.id,
-                  squadName: pool.title,
-                  amount: pool.stakeAmount,
-                  token: pool.tokenSymbol,
-                  alarmTime: timeLabel,
-                  escrowPda: pool.poolPubkey,
-                }),
-                lobbyUrl: buildSquadLobbyUrl(pool.id),
-                feed: [],
-              },
-              ...prev.squads,
-            ];
-
-        return {
-          ...prev,
-          stakes: nextStakes,
-          squads: nextSquads,
-        };
-      });
-
-      void refreshPoolTractions(pool.id);
-      void refreshGlobalActivity();
-      pushToast(
-        'success',
-        'Joined Pool & Added Alarm',
-        `${pool.title} (${timeLabel}) is now on your Today alarms with live team traction.`
-      );
-    },
-    [
-      wallet,
-      treasuryConfig?.escrowWallet,
-      treasuryConfig?.treasuryWallet,
-      devnet.blockhash,
-      updateUserData,
-      refreshPoolTractions,
-      refreshGlobalActivity,
-      pushToast,
-    ]
   );
 
   // Live 1-second clock ticker
@@ -747,7 +596,6 @@ export default function App() {
   const triggerAlarmForStake = useCallback(
     (stake: StakeCommitment) => {
       if (ringingStake || inLiveCamera || celebrationReceipt) return;
-      setRingingPoolId(stake.poolId);
       setRingingStake(stake);
       setInLiveCamera(false);
       setAlarmMuted(false);
@@ -1029,7 +877,7 @@ export default function App() {
     };
   };
 
-  // Create stake via real Devnet SPL USDC or live-priced SOL transfer directly into Actake Escrow Wallet
+  // Create stake (Solo default or Public Community) via real Devnet SPL USDC or live-priced SOL transfer
   const handleCreateStake = async (params: {
     category: HabitCategory;
     amount: number;
@@ -1038,10 +886,25 @@ export default function App() {
     alarmMinute: number;
     motivationNote?: string;
     frequencyLabel?: string;
+    visibility?: StakeVisibility;
+    poolName?: string;
+    totalDays?: number;
+    recurrencePattern?: RecurrenceCadence;
   }) => {
     if (!wallet || !userData) return;
     setSubmittingStake(true);
     try {
+      const resolvedVisibility: StakeVisibility = params.visibility ?? 'solo';
+      const resolvedDays = clampRecurringDays(params.totalDays ?? 1);
+      const resolvedPattern: RecurrenceCadence =
+        resolvedDays === 1 ? 'once' : params.recurrencePattern ?? 'daily';
+      const scheduleLabel =
+        params.frequencyLabel || formatScheduleLabel(resolvedDays, resolvedPattern);
+      const resolvedTitle =
+        resolvedVisibility === 'community' && params.poolName?.trim()
+          ? params.poolName.trim()
+          : params.category.name;
+
       const [recentBlockhash, escrowPda] = await Promise.all([
         fetchLatestDevnetBlockhash(),
         deriveEscrowPoolPda(wallet.publicKey, params.category.id),
@@ -1069,19 +932,47 @@ export default function App() {
         recentBlockhash,
         metadata: {
           categoryId: params.category.id,
+          visibility: resolvedVisibility,
+          totalDays: resolvedDays,
           alarm: `${String(params.alarmHour).padStart(2, '0')}:${String(params.alarmMinute).padStart(2, '0')}`,
         },
       });
 
       const tokenCfg = TOKEN_CONFIGS[params.token];
+      const payoutPreview = calculateDailyPayoutBreakdown({
+        totalStake: params.amount,
+        totalDays: resolvedDays,
+        token: params.token,
+        visibility: resolvedVisibility,
+      });
+
+      const nowTs = Date.now();
+      const stakeId =
+        resolvedVisibility === 'community'
+          ? `${resolvedTitle
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/(^-|-$)/g, '')
+              .slice(0, 24) || 'pool'}-${nowTs.toString(36)}`
+          : `stake-${nowTs}`;
+
+      const timeLabel = formatClockTime12h(params.alarmHour, params.alarmMinute).full;
 
       const newStake: StakeCommitment = {
-        id: `stake-${Date.now()}`,
+        id: stakeId,
         categoryId: params.category.id,
-        categoryName: params.category.name,
+        categoryName: resolvedTitle,
         environmentHint: params.category.environmentHint,
         motivationNote: params.motivationNote,
-        frequencyLabel: params.frequencyLabel || 'Daily',
+        frequencyLabel: scheduleLabel,
+        visibility: resolvedVisibility,
+        poolName: resolvedVisibility === 'community' ? resolvedTitle : undefined,
+        squadName: resolvedVisibility === 'community' ? resolvedTitle : undefined,
+        totalDays: resolvedDays,
+        completedDays: 0,
+        dailyPrincipal: payoutPreview.baseDailyPrincipal,
+        claimedPrincipalTotal: 0,
+        recurrencePattern: resolvedPattern,
         amount: params.amount,
         token: params.token,
         protocolFeePct: tokenCfg.protocolFeePct,
@@ -1100,14 +991,76 @@ export default function App() {
         explorerUrl: transferResult.explorerUrl,
         solscanUrl: transferResult.solscanUrl,
         recentBlockhash,
-        createdAt: Date.now(),
+        createdAt: nowTs,
         status: 'locked',
-        slashedBonusEstimate: Number((params.amount * (params.token === 'SKR' ? 0.24 : 0.18)).toFixed(2)),
+        slashedBonusEstimate: payoutPreview.estDailyBonus,
       };
+
+      const newPublicSquad: SquadPool | null =
+        resolvedVisibility === 'community'
+          ? {
+              id: stakeId,
+              name: resolvedTitle,
+              categoryLabel: `Public Pool · ${resolvedDays === 1 ? 'One-Time' : `${resolvedDays}-Day Cycle`}`,
+              description:
+                params.motivationNote?.trim() ||
+                `Public ${params.category.name} stake pool ($${params.amount.toFixed(2)} ${params.token} buy-in · $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock) with a ${timeLabel} live verification cutoff.`,
+              verificationRule: `15-min live AI camera window before ${timeLabel} · ${scheduleLabel}.`,
+              durationDays: resolvedDays,
+              poolPubkey: escrowPda,
+              alarmTimeLabel: timeLabel,
+              alarmHour: params.alarmHour,
+              alarmMinute: params.alarmMinute,
+              stakeAmount: params.amount,
+              token: params.token,
+              memberCount: 1,
+              checkedInPct: 100,
+              totalPot: params.amount,
+              slashedPot: 0,
+              blinkUrl: buildSquadBlinkUrl({
+                poolId: stakeId,
+                squadName: resolvedTitle,
+                amount: params.amount,
+                token: params.token,
+                alarmTime: timeLabel,
+                escrowPda,
+              }),
+              lobbyUrl: buildSquadLobbyUrl(stakeId),
+              members: [
+                {
+                  id: `mem-creator-${nowTs}`,
+                  memberName: 'You (Creator)',
+                  initials: 'YO',
+                  status: 'active',
+                  checkinsCompleted: 0,
+                  totalDays: resolvedDays,
+                  streakDays: 0,
+                  stakedAmount: params.amount,
+                  lastProofLabel: `Locked $${params.amount.toFixed(2)} ${params.token} · Pool opened`,
+                  likes: 1,
+                  fires: 1,
+                },
+              ],
+              feed: [
+                {
+                  id: `feed-init-${nowTs}`,
+                  memberName: 'You',
+                  initials: 'YO',
+                  timeLabel: 'Pool Created',
+                  streak: 0,
+                  itemVerified: `Opened public pool · $${params.amount.toFixed(2)} ${params.token} (${scheduleLabel})`,
+                  status: 'verified',
+                  likes: 1,
+                  fires: 1,
+                },
+              ],
+            }
+          : null;
 
       updateUserData((prev) => ({
         ...prev,
         stakes: [newStake, ...prev.stakes],
+        squads: newPublicSquad ? [newPublicSquad, ...prev.squads] : prev.squads,
       }));
 
       void fetch('/api/pools', {
@@ -1116,13 +1069,14 @@ export default function App() {
         body: JSON.stringify({
           id: newStake.id,
           poolPubkey: escrowPda,
-          title: params.category.name,
+          title: resolvedTitle,
           categoryId: params.category.id,
           environmentHint: params.category.environmentHint,
           creatorPubkey: wallet.publicKey,
           tokenSymbol: params.token,
-          poolType: 0,
+          poolType: resolvedVisibility === 'community' ? 1 : 0,
           stakeAmount: params.amount,
+          totalDays: resolvedDays,
           alarmHour: params.alarmHour,
           alarmMinute: params.alarmMinute,
           joinedTxSignature: transferResult.signature,
@@ -1142,8 +1096,12 @@ export default function App() {
 
       pushToast(
         'success',
-        'Stake Transferred to Escrow',
-        `${params.category.name} · ${settledLabel} sent on-chain to Actake Escrow for ${formatClockTime12h(params.alarmHour, params.alarmMinute).full}.`
+        resolvedVisibility === 'community'
+          ? 'Public Community Pool Published'
+          : 'Stake Transferred to Escrow',
+        resolvedVisibility === 'community'
+          ? `${resolvedTitle} is live on Explore · ${settledLabel} locked (${scheduleLabel}, $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock).`
+          : `${resolvedTitle} · ${settledLabel} locked (${scheduleLabel}, $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock) for ${timeLabel}.`
       );
       setActiveTab('home');
     } finally {
@@ -1189,11 +1147,20 @@ export default function App() {
     const tokenCfg = TOKEN_CONFIGS[ringingStake.token];
     const actPointsAwarded = 50 * tokenCfg.yieldMultiplier;
     const nextStreak = userData.streakDays + 1;
+    const totalDays = Math.max(1, ringingStake.totalDays ?? 1);
+    const dayIndex = Math.min(totalDays, (ringingStake.completedDays ?? 0) + 1);
+    const daySplit = calculateDailyPayoutBreakdown({
+      totalStake: ringingStake.amount,
+      totalDays,
+      token: ringingStake.token,
+      visibility: ringingStake.visibility,
+      dayIndex,
+    });
 
-    // Request authoritative settlement quote from server (0% fee on SKR, 1.5% on USDC)
-    let principalAmount = ringingStake.amount;
-    let slashedBonus = ringingStake.slashedBonusEstimate;
-    let totalEarned = Number((principalAmount + slashedBonus).toFixed(2));
+    // Request authoritative per-day split settlement quote from server (0% fee on SKR, 1.5% on USDC)
+    let principalAmount = daySplit.principalForDay;
+    let slashedBonus = daySplit.estDailyBonus;
+    let totalEarned = daySplit.estNetDailyPayout;
     try {
       const quoteData = await safeFetchJson<{
         quote?: {
@@ -1208,6 +1175,8 @@ export default function App() {
           userPubkey: wallet.publicKey,
           fallbackPrincipal: ringingStake.amount,
           fallbackToken: ringingStake.token,
+          totalDays,
+          dayIndex,
         }),
         retries: 0,
       });
@@ -1217,7 +1186,7 @@ export default function App() {
         totalEarned = Number(quoteData.quote.totalPayout ?? totalEarned);
       }
     } catch {
-      // fall back cleanly to local estimate
+      // fall back cleanly to local split-day estimate
     }
 
     const now = new Date();
@@ -1259,13 +1228,16 @@ export default function App() {
       blinkUrl: buildSquadBlinkUrl({
         poolId: ringingPoolId || ringingStake.id,
         squadName: ringingStake.squadName || ringingStake.categoryName,
-        amount: principalAmount,
+        amount: ringingStake.amount,
         token: ringingStake.token,
         alarmTime: verifiedTimeLabel,
         escrowPda: ringingStake.escrowPda,
       }),
       claimed: false,
       confirmationMs: durationMs,
+      dayIndex,
+      totalDays,
+      isFinalDay: dayIndex >= totalDays,
     };
 
     setInLiveCamera(false);
@@ -1273,10 +1245,6 @@ export default function App() {
     setRingingPoolId(undefined);
     setActiveChallenge(null);
     setCelebrationReceipt(receipt);
-    const verifiedPoolTarget = ringingPoolId || ringingStake.poolId;
-    if (verifiedPoolTarget) {
-      void refreshPoolTractions(verifiedPoolTarget);
-    }
   };
 
   // Sign & broadcast actake_escrow::claim_payout on Celebration screen, routing 1.5% USDC protocol fee on-chain to Treasury
@@ -1349,13 +1317,18 @@ export default function App() {
         claimSolscanUrl = claimResult.solscanUrl;
       }
 
+      const receiptTotalDays = Math.max(1, celebrationReceipt.totalDays ?? 1);
+      const receiptDayIndex = Math.max(1, celebrationReceipt.dayIndex ?? 1);
+
       void fetch(`/api/pools/${encodeURIComponent(celebrationReceipt.stakeId)}/settle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userPubkey: wallet.publicKey,
-          fallbackPrincipal: celebrationReceipt.principalAmount,
+          fallbackPrincipal: celebrationReceipt.principalAmount * receiptTotalDays,
           fallbackToken: celebrationReceipt.token,
+          totalDays: receiptTotalDays,
+          dayIndex: receiptDayIndex,
           txSignature: claimSignature,
           onchainConfirmed: claimConfirmed,
         }),
@@ -1369,7 +1342,10 @@ export default function App() {
       const historyEntry: HistoryEntry = {
         id: `hist-${Date.now()}`,
         dateIso: new Date().toISOString(),
-        habitTitle: celebrationReceipt.categoryName,
+        habitTitle:
+          receiptTotalDays > 1
+            ? `${celebrationReceipt.categoryName} (Day ${receiptDayIndex}/${receiptTotalDays})`
+            : celebrationReceipt.categoryName,
         verifiedItem: celebrationReceipt.verifiedItemName,
         token: celebrationReceipt.token,
         principal: celebrationReceipt.principalAmount,
@@ -1387,9 +1363,20 @@ export default function App() {
 
       updateUserData((prev) => ({
         ...prev,
-        stakes: prev.stakes.map((s) =>
-          s.id === celebrationReceipt.stakeId ? { ...s, status: 'claimed' } : s
-        ),
+        stakes: prev.stakes.map((s) => {
+          if (s.id !== celebrationReceipt.stakeId) return s;
+          const stakeTotalDays = Math.max(1, s.totalDays ?? receiptTotalDays);
+          const nextCompleted = Math.min(stakeTotalDays, (s.completedDays ?? 0) + 1);
+          const isCycleDone = nextCompleted >= stakeTotalDays;
+          return {
+            ...s,
+            completedDays: nextCompleted,
+            claimedPrincipalTotal: Number(
+              ((s.claimedPrincipalTotal ?? 0) + celebrationReceipt.principalAmount).toFixed(2)
+            ),
+            status: isCycleDone ? 'claimed' : 'locked',
+          };
+        }),
         earnedUsdcBalance:
           celebrationReceipt.token === 'USDC'
             ? Number((prev.earnedUsdcBalance + celebrationReceipt.totalEarned).toFixed(2))
@@ -1414,7 +1401,7 @@ export default function App() {
       );
       pushToast(
         'success',
-        'Payout Claimed',
+        receiptTotalDays > 1 ? `Day ${receiptDayIndex}/${receiptTotalDays} Payout Claimed` : 'Payout Claimed',
         protocolFeeUsd > 0 && settledAsset
           ? `Redeemed $${celebrationReceipt.totalEarned.toFixed(2)} ${celebrationReceipt.token} · 1.5% protocol fee (${settledAsset === 'USDC' ? `$${settledAmount?.toFixed(2)} USDC` : `${settledAmount?.toFixed(4)} SOL`}) sent to Actake Treasury.`
           : `Redeemed $${celebrationReceipt.totalEarned.toFixed(2)} ${celebrationReceipt.token} (0% fee) into your vault.`
@@ -1430,36 +1417,41 @@ export default function App() {
     }
   };
 
-  // Direct claim helper for verified stakes shown on the Today dashboard
+  // Direct claim helper for verified stakes shown on the Today dashboard (supports split multi-day payouts)
   const handleClaimVerifiedStake = async (stake: StakeCommitment) => {
     if (!wallet || stake.status !== 'verified') return;
     setClaimingStakeId(stake.id);
     try {
-      let totalPayout = Number((stake.amount + stake.slashedBonusEstimate).toFixed(2));
+      const totalDays = Math.max(1, stake.totalDays ?? 1);
+      const dayIndex = Math.min(totalDays, (stake.completedDays ?? 0) + 1);
+      const daySplit = calculateDailyPayoutBreakdown({
+        totalStake: stake.amount,
+        totalDays,
+        token: stake.token,
+        visibility: stake.visibility,
+        dayIndex,
+      });
+
+      let principalForDay = daySplit.principalForDay;
       let bonus = stake.slashedBonusEstimate;
-      let protocolFeeUsd =
-        stake.token === 'USDC'
-          ? Number(
-              (
-                (stake.amount + stake.slashedBonusEstimate) *
-                (TOKEN_CONFIGS.USDC.protocolFeePct / 100)
-              ).toFixed(4)
-            )
-          : 0;
+      let totalPayout = daySplit.estNetDailyPayout;
+      let protocolFeeUsd = daySplit.dailyProtocolFee;
       try {
-        const settlePoolTarget = stake.poolId || stake.id;
-        const quoteResp = await fetch(`/api/pools/${encodeURIComponent(settlePoolTarget)}/settle`, {
+        const quoteResp = await fetch(`/api/pools/${encodeURIComponent(stake.id)}/settle`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             userPubkey: wallet.publicKey,
             fallbackPrincipal: stake.amount,
             fallbackToken: stake.token,
+            totalDays,
+            dayIndex,
           }),
         });
         if (quoteResp.ok) {
           const data = await quoteResp.json();
           if (data?.quote) {
+            principalForDay = Number(data.quote.principalAmount ?? principalForDay);
             bonus = Number(data.quote.netSlashedBonus ?? bonus);
             totalPayout = Number(data.quote.totalPayout ?? totalPayout);
             if (typeof data.quote.protocolFee === 'number' && data.quote.protocolFee >= 0) {
@@ -1495,6 +1487,8 @@ export default function App() {
           recentBlockhash,
           metadata: {
             protocolFeeUsd,
+            dayIndex,
+            totalDays,
           },
         });
         claimSignature = feeTransfer.signature;
@@ -1522,30 +1516,30 @@ export default function App() {
         claimSolscanUrl = claimResult.solscanUrl;
       }
 
-      void fetch(`/api/pools/${encodeURIComponent(stake.poolId || stake.id)}/settle`, {
+      void fetch(`/api/pools/${encodeURIComponent(stake.id)}/settle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userPubkey: wallet.publicKey,
           fallbackPrincipal: stake.amount,
           fallbackToken: stake.token,
+          totalDays,
+          dayIndex,
           txSignature: claimSignature,
           onchainConfirmed: claimConfirmed,
         }),
       }).then(() => {
         void refreshTreasurySummary();
-        if (stake.poolId) {
-          void refreshPoolTractions(stake.poolId);
-        }
       });
 
       const historyEntry: HistoryEntry = {
         id: `hist-${Date.now()}`,
         dateIso: new Date().toISOString(),
-        habitTitle: stake.categoryName,
+        habitTitle:
+          totalDays > 1 ? `${stake.categoryName} (Day ${dayIndex}/${totalDays})` : stake.categoryName,
         verifiedItem: 'Verified Proof Settled',
         token: stake.token,
-        principal: stake.amount,
+        principal: principalForDay,
         bonus,
         totalPayout,
         txSignature: claimSignature,
@@ -1558,9 +1552,21 @@ export default function App() {
         status: 'claimed',
       };
 
+      const isCycleDone = dayIndex >= totalDays;
       updateUserData((prev) => ({
         ...prev,
-        stakes: prev.stakes.map((s) => (s.id === stake.id ? { ...s, status: 'claimed' } : s)),
+        stakes: prev.stakes.map((s) =>
+          s.id === stake.id
+            ? {
+                ...s,
+                completedDays: dayIndex,
+                claimedPrincipalTotal: Number(
+                  ((s.claimedPrincipalTotal ?? 0) + principalForDay).toFixed(2)
+                ),
+                status: isCycleDone ? 'claimed' : 'locked',
+              }
+            : s
+        ),
         earnedUsdcBalance:
           stake.token === 'USDC'
             ? Number((prev.earnedUsdcBalance + totalPayout).toFixed(2))
@@ -1577,7 +1583,7 @@ export default function App() {
       }
       pushToast(
         'success',
-        'Payout Settled',
+        totalDays > 1 ? `Day ${dayIndex}/${totalDays} Payout Settled` : 'Payout Settled',
         protocolFeeUsd > 0 && settledAsset
           ? `Redeemed $${totalPayout.toFixed(2)} ${stake.token} · 1.5% protocol fee sent on-chain to Actake Treasury.`
           : `Redeemed $${totalPayout.toFixed(2)} ${stake.token} for ${stake.categoryName}.`
@@ -1696,9 +1702,6 @@ export default function App() {
 
       void refreshGlobalActivity();
       void refreshTreasurySummary();
-      if (stake.poolId) {
-        void refreshPoolTractions(stake.poolId);
-      }
       if (slashTransfer.broadcastedOnChain) {
         void syncDevnet(wallet.publicKey);
       }
@@ -1719,35 +1722,129 @@ export default function App() {
     }
   };
 
-  // Geo-Hunt proof launch (triggers live camera verification with hunt target)
-  const handleLaunchGeoProof = (hunt: GeoHuntZone) => {
-    if (!wallet || !userData) return;
-    const huntStake: StakeCommitment = {
-      id: `hunt-${hunt.id}-${Date.now()}`,
-      categoryId: 'outdoors_grass',
-      categoryName: hunt.title,
-      environmentHint: `${hunt.title} geofence location (${hunt.targetItemHint})`,
-      amount: 15,
-      token: 'USDC',
-      protocolFeePct: 1.5,
-      alarmHour: new Date().getHours(),
-      alarmMinute: new Date().getMinutes(),
-      alarmSound: userData.alarmSettings.selectedSound,
-      escrowPda: `ACTKGeoHunt${hunt.id.slice(-6)}PoolPDA`,
-      joinTxSignature: `GeoHuntJoin${Date.now()}`,
-      recentBlockhash: devnet.blockhash || 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
-      createdAt: Date.now(),
-      status: 'ringing',
-      slashedBonusEstimate: 6.5,
-    };
+  // Fund a new GeoDrop AR Scavenger Hunt pool on Solana Devnet directly to Actake Escrow
+  const handleFundGeoDropEscrow = async (params: {
+    token: 'SKR' | 'USDC';
+    totalPoolAmount: number;
+    title: string;
+    landmarkName: string;
+  }) => {
+    if (!wallet) {
+      throw new Error('Connect a Solana wallet before creating a GeoDrop hunt.');
+    }
+    const [recentBlockhash, escrowPda] = await Promise.all([
+      fetchLatestDevnetBlockhash(),
+      deriveEscrowPoolPda(wallet.publicKey, `geodrop-${Date.now()}`),
+    ]);
 
-    setRingingStake(huntStake);
-    setAlarmMuted(true); // Geo-hunt camera proof doesn't blast alarm audio
-    requestChallengeForStake(huntStake);
+    const depositTarget = resolveStakeDepositDestination({
+      poolPda: escrowPda,
+      runtimeEscrowWallet: treasuryConfig?.escrowWallet,
+    });
+
+    if (!depositTarget.safeForRealTokens) {
+      throw new Error(
+        'Set ACTAKE_ESCROW_WALLET (public Solana address) in your environment variables before funding a GeoDrop hunt.'
+      );
+    }
+
+    const transferResult = await executeDirectOnChainTransfer({
+      instructionType: 'join_pool',
+      destination: depositTarget.destination,
+      token: params.token,
+      usdAmount: params.totalPoolAmount,
+      escrowPda,
+      escrowWallet: depositTarget.destination,
+      treasuryWallet: treasuryConfig?.treasuryWallet || CONFIGURED_CLIENT_TREASURY_WALLET,
+      recentBlockhash,
+      metadata: {
+        kind: 'geodrop_hunt',
+        title: params.title.slice(0, 32),
+        landmark: params.landmarkName.slice(0, 32),
+      },
+    });
+
+    void refreshTreasurySummary();
+    if (transferResult.broadcastedOnChain) {
+      void syncDevnet(wallet.publicKey);
+    }
+
+    return {
+      signature: transferResult.signature,
+      escrowWallet: depositTarget.destination,
+      settledAsset: transferResult.settledAsset,
+      settledAmount: transferResult.settledAmount,
+      broadcastedOnChain: transferResult.broadcastedOnChain,
+    };
   };
 
-  // Require wallet connection before previewing or joining a shared pool link/code
+  // Sign & broadcast server-built Oracle Ed25519 claim_geodrop transaction via Seeker Seed Vault / connected wallet
+  const handleSignGeoDropClaimTx = async (
+    serializedTxBase64: string,
+    _claimMeta: VerifyGeoDropClaimResponse
+  ) => {
+    if (!wallet) {
+      throw new Error('Connect a Solana wallet to sign and claim this GeoDrop chest.');
+    }
+    const binaryStr = window.atob(serializedTxBase64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+    const tx = Transaction.from(bytes);
+    const txResult = await signActakeTransaction(tx, wallet);
+    void refreshTreasurySummary();
+    if (txResult.broadcastedOnChain) {
+      void syncDevnet(wallet.publicKey);
+    }
+    return {
+      signature: txResult.signature,
+      broadcastedOnChain: txResult.broadcastedOnChain,
+      explorerUrl: txResult.explorerUrl,
+      solscanUrl: txResult.solscanUrl || buildDevnetSolscanTxUrl(txResult.signature),
+    };
+  };
+
+  // Allow viewing a shared /squad/:poolId web lobby even before wallet connect
   if (!wallet || !userData) {
+    if (activeLobbyPoolId) {
+      return (
+        <div className="min-h-screen actake-canvas text-[#111114] flex flex-col">
+          <header className="sticky top-0 z-30 bg-[#FFF4EE]/90 backdrop-blur-md border-b border-[#F2E2D8]">
+            <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+              <button type="button" onClick={exitSquadLobby} className="text-left">
+                <BrandMark size="md" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConnectWallet('pollar:connect')}
+                className="min-h-[40px] px-4 py-2 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-semibold whitespace-nowrap transition-colors"
+              >
+                Sign In with Pollar
+              </button>
+            </div>
+          </header>
+          <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-12">
+            <SquadLobbyView
+              poolId={activeLobbyPoolId}
+              wallet={null}
+              onBack={exitSquadLobby}
+              onRequestConnectWallet={() => handleConnectWallet('pollar:connect')}
+              onLaunchBrowserCheckin={() => handleConnectWallet('pollar:connect')}
+            />
+          </main>
+          {pollarModalMode && (
+            <PollarModal
+              mode={pollarModalMode}
+              onFallbackVault={() => void handleConnectWallet('vault:browser-ed25519')}
+              onClose={() => setPollarModalMode(null)}
+            />
+          )}
+          <ToastHost toasts={toasts} onDismiss={dismissToast} />
+        </div>
+      );
+    }
+
     return (
       <>
         {bootSplash && (
@@ -1766,7 +1863,6 @@ export default function App() {
           platform={platform}
           connecting={connectingWallet}
           error={walletError}
-          pendingPoolInvite={activeLobbyPoolId}
           onConnect={handleConnectWallet}
         />
         {connectingWallet && (
@@ -1788,6 +1884,10 @@ export default function App() {
             onClose={() => setPollarModalMode(null)}
           />
         )}
+        <div className="fixed bottom-4 right-4 z-[60]">
+          <PWAInstallButton variant="compact" className="shadow-lg" />
+        </div>
+        <OfflineIndicator />
         <ToastHost toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -1823,7 +1923,7 @@ export default function App() {
                   onClick={() => {
                     setActiveLobbyPoolId(null);
                     setActiveTab(item.id);
-                    window.history.pushState({}, '', '/');
+                    window.history.pushState({}, '', item.id === 'hunts' ? '/hunts' : '/');
                   }}
                   className={`min-h-[44px] px-3.5 py-2 rounded-full inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                     active
@@ -1838,7 +1938,8 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="compact" />
             <button
               type="button"
               onClick={() => setWalletSheetOpen(true)}
@@ -1850,6 +1951,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      <OfflineIndicator />
 
       {/* Main Content Workspace */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-28 md:pb-12">
@@ -1857,13 +1959,6 @@ export default function App() {
           <SquadLobbyView
             poolId={activeLobbyPoolId}
             wallet={wallet}
-            isInPersonalAlarms={userData.stakes.some(
-              (s) =>
-                (s.poolId === activeLobbyPoolId ||
-                  (s.inviteCode &&
-                    s.inviteCode.toUpperCase() === activeLobbyPoolId.toUpperCase())) &&
-                (s.status === 'locked' || s.status === 'verified')
-            )}
             onBack={exitSquadLobby}
             onRequestConnectWallet={() => setWalletSheetOpen(true)}
             onLaunchBrowserCheckin={(lobbyStake, poolId) => {
@@ -1871,14 +1966,6 @@ export default function App() {
               setRingingStake(lobbyStake);
               setAlarmMuted(true);
               requestChallengeForStake(lobbyStake);
-            }}
-            onPoolJoined={handlePoolJoined}
-            onGoToToday={() => {
-              setActiveLobbyPoolId(null);
-              setActiveTab('home');
-              if (typeof window !== 'undefined') {
-                window.history.pushState({}, '', '/');
-              }
             }}
           />
         ) : (
@@ -1901,10 +1988,10 @@ export default function App() {
                 globalActivity={globalActivity}
                 globalActivityLoading={globalActivityLoading}
                 globalActivityError={globalActivityError}
-                tractionByPoolId={tractionByPoolId}
                 onRetryGlobalActivity={() => void refreshGlobalActivity()}
                 onRefreshDevnet={() => void syncDevnet(wallet.publicKey, true)}
                 onOpenMissions={() => setActiveTab('missions')}
+                onOpenHunts={() => setActiveTab('hunts')}
                 onOpenAlarmSettings={() => setAlarmSettingsOpen(true)}
                 onOpenPollarFund={handleOpenPollarFund}
                 onOpenWalletSheet={() => setWalletSheetOpen(true)}
@@ -1927,8 +2014,10 @@ export default function App() {
                 defaultAlarmSound={userData.alarmSettings.selectedSound}
                 submitting={submittingStake}
                 initialPreset={pendingExplorePreset}
+                initialVisibility={pendingCreateVisibility}
                 treasuryConfig={treasuryConfig}
                 onClearPreset={handleClearPendingExplorePreset}
+                onClearInitialVisibility={() => setPendingCreateVisibility(null)}
                 onAddCustomCategory={(cat) =>
                   updateUserData((prev) => ({
                     ...prev,
@@ -1942,12 +2031,65 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'hunts' && <HuntsView onLaunchGeoProof={handleLaunchGeoProof} />}
+            {activeTab === 'hunts' && (
+              <HuntsView
+                walletPubkey={wallet.publicKey}
+                escrowWallet={treasuryConfig?.escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET}
+                initialHuntId={activeHuntId}
+                onActiveHuntChange={(nextId) => {
+                  setActiveHuntId(nextId);
+                  if (typeof window !== 'undefined') {
+                    window.history.replaceState(
+                      {},
+                      '',
+                      nextId ? `/hunts?hunt=${encodeURIComponent(nextId)}` : '/hunts'
+                    );
+                  }
+                }}
+                onFundHuntEscrow={handleFundGeoDropEscrow}
+                onSignClaimTx={handleSignGeoDropClaimTx}
+                onHuntClaimed={(receipt) => {
+                  const claimEntry: HistoryEntry = {
+                    id: `hunt-hist-${receipt.hunt.id}-${Date.now()}`,
+                    dateIso: new Date().toISOString(),
+                    kind: 'hunt',
+                    huntId: receipt.hunt.id,
+                    landmarkName: receipt.hunt.landmarkName,
+                    habitTitle: receipt.hunt.title,
+                    verifiedItem: `AR GeoDrop · ${receipt.hunt.landmarkName}`,
+                    token: receipt.hunt.tokenSymbol,
+                    principal: 0,
+                    bonus: receipt.hunt.rewardPerChest,
+                    totalPayout: receipt.hunt.rewardPerChest,
+                    txSignature: receipt.claimTxSignature,
+                    onchainConfirmed: true,
+                    explorerUrl: receipt.explorerUrl,
+                    solscanUrl: receipt.solscanUrl,
+                    status: 'claimed',
+                  };
+                  updateUserData((prev) => {
+                    const alreadyRecorded = prev.history.some(
+                      (h) =>
+                        h.txSignature === claimEntry.txSignature ||
+                        (h.kind === 'hunt' && h.huntId === receipt.hunt.id)
+                    );
+                    if (alreadyRecorded) return prev;
+                    return {
+                      ...prev,
+                      actPoints: prev.actPoints + 150,
+                      history: [claimEntry, ...prev.history],
+                    };
+                  });
+                }}
+                onNotify={pushToast}
+              />
+            )}
 
             {activeTab === 'squads' && (
               <SquadsView
                 squads={userData.squads}
                 onOpenSquadLobby={navigateToSquadLobby}
+                onOpenHunt={(huntId) => navigateToHunt(huntId)}
                 onSelectTemplateToStake={(preset) => {
                   setPendingExplorePreset(preset);
                   setActiveTab('missions');
@@ -1972,31 +2114,9 @@ export default function App() {
                     }),
                   }))
                 }
-                onCreateSquad={(squad: SquadPool) => {
-                  updateUserData((prev) => ({
-                    ...prev,
-                    squads: [squad, ...prev.squads],
-                  }));
-                  pushToast(
-                    'success',
-                    'Community Pool Created',
-                    `${squad.name} · $${squad.stakeAmount} ${squad.token} accountability pool is live.`
-                  );
-                  void fetch('/api/pools', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      id: squad.id,
-                      inviteCode: squad.inviteCode,
-                      title: squad.name,
-                      creatorPubkey: wallet.publicKey,
-                      tokenSymbol: squad.token,
-                      poolType: 1,
-                      stakeAmount: squad.stakeAmount,
-                      alarmHour: squad.alarmHour ?? 7,
-                      alarmMinute: squad.alarmMinute ?? 0,
-                    }),
-                  }).then(() => refreshGlobalActivity());
+                onOpenCreateCommunity={() => {
+                  setPendingCreateVisibility('community');
+                  setActiveTab('missions');
                 }}
               />
             )}
@@ -2007,6 +2127,9 @@ export default function App() {
                 stakes={userData.stakes}
                 streakDays={userData.streakDays}
                 solPriceUsd={devnet.solPriceUsd}
+                walletPubkey={wallet.publicKey}
+                walletName={wallet.walletName}
+                onOpenHunt={(huntId) => navigateToHunt(huntId)}
               />
             )}
 
@@ -2050,7 +2173,7 @@ export default function App() {
                 onClick={() => {
                   setActiveLobbyPoolId(null);
                   setActiveTab(item.id);
-                  window.history.pushState({}, '', '/');
+                  window.history.pushState({}, '', item.id === 'hunts' ? '/hunts' : '/');
                 }}
                 className={`min-h-[44px] rounded-full flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
                   active

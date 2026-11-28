@@ -1,21 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowUpRight,
   Award,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   Compass,
-  Copy,
   Crown,
+  Dumbbell,
   Flame,
+  Footprints,
+  Globe,
   Info,
   Link2,
-  Loader2,
+  MapPin,
   Plus,
   Search,
   Share2,
@@ -28,12 +30,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SquadMemberStanding, SquadPool, TokenType } from '../types/actake';
-import { buildSquadBlinkUrl, buildSquadLobbyUrl } from '../solana/actakeEscrow';
+import { GeoHuntRecord } from '../types/geodrops';
 import {
-  derivePoolInviteCode,
-  looksLikePoolInviteOrLink,
-  parsePoolInviteInput,
-} from '../utils/poolLinks';
+  ACCOUNTABILITY_TRACKS,
+  type StepStakePool,
+} from '../features/accountability-pools/types';
+import { buildHuntUrl, buildSquadBlinkUrl, buildSquadLobbyUrl } from '../solana/actakeEscrow';
+import { calculateDailyPayoutBreakdown } from '../utils/stakePayouts';
 import { MascotDisplay } from './MascotDisplay';
 import { EmptyState } from './UiPrimitives';
 
@@ -44,19 +47,24 @@ export interface ExploreHabitPreset {
   alarmHour: number;
   alarmMinute: number;
   motivationNote: string;
+  totalDays?: number;
+  visibility?: 'solo' | 'community';
 }
 
 interface SquadsViewProps {
   squads: SquadPool[];
   onToggleReaction: (squadId: string, feedId: string, kind: 'like' | 'fire') => void;
-  onCreateSquad: (squad: SquadPool) => void;
+  onOpenCreateCommunity: () => void;
   onOpenSquadLobby: (poolId: string) => void;
+  onOpenTrackPool?: (poolId: string) => void;
+  onOpenHunt?: (huntId: string) => void;
   onSelectTemplateToStake: (preset: ExploreHabitPreset) => void;
 }
 
-type ExploreSection = 'templates' | 'feed' | 'community';
+type ExploreSection = 'templates' | 'feed' | 'hunts' | 'community';
 type LeaderboardFilter = 'all' | 'verified' | 'active' | 'slashed';
 type PoolRightView = 'leaderboard' | 'feed';
+type PoolKindFilter = 'all' | 'habit' | 'track';
 
 interface HabitPack {
   id: string;
@@ -416,8 +424,10 @@ function resolvePoolMeta(squad: SquadPool): EnrichedPoolMeta {
 export const SquadsView: React.FC<SquadsViewProps> = ({
   squads,
   onToggleReaction,
-  onCreateSquad,
+  onOpenCreateCommunity,
   onOpenSquadLobby,
+  onOpenTrackPool,
+  onOpenHunt,
   onSelectTemplateToStake,
 }) => {
   // Templates tab comes first as the default Explore landing tab; Pools is the last tab
@@ -428,18 +438,121 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   const [aboutExpanded, setAboutExpanded] = useState(false);
   const [leaderboardFilter, setLeaderboardFilter] = useState<LeaderboardFilter>('all');
   const [poolRightView, setPoolRightView] = useState<PoolRightView>('leaderboard');
+  const [poolKindFilter, setPoolKindFilter] = useState<PoolKindFilter>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
-  const [resolvingPool, setResolvingPool] = useState(false);
-  const [resolveError, setResolveError] = useState<string | null>(null);
-  const [createOpen, setCreateOpen] = useState(false);
 
-  const [newName, setNewName] = useState('');
-  const [newDescription, setNewDescription] = useState('');
-  const [newTime, setNewTime] = useState('06:30');
-  const [newAmount, setNewAmount] = useState(10);
-  const [newToken, setNewToken] = useState<TokenType>('USDC');
-  const [createError, setCreateError] = useState<string | null>(null);
+  // Synced live server pools, public Track Pools & public GeoDrops AR Hunts so everyone can explore everything
+  const [serverPools, setServerPools] = useState<SquadPool[]>([]);
+  const [publicTrackPools, setPublicTrackPools] = useState<StepStakePool[]>([]);
+  const [exploreHunts, setExploreHunts] = useState<GeoHuntRecord[]>([]);
+  const [huntsLoading, setHuntsLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    fetch('/api/pools?type=1')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { pools?: Array<{
+        id: string;
+        title: string;
+        tokenSymbol: TokenType;
+        stakeAmount: number;
+        totalDays: number;
+        alarmHour: number;
+        alarmMinute: number;
+        totalStaked: number;
+        participantCount: number;
+        slashedPotAvailable: number;
+        environmentHint?: string;
+      }> } | null) => {
+        if (cancelled || !data || !Array.isArray(data.pools)) return;
+        const mapped: SquadPool[] = data.pools.map((p) => {
+          const period = p.alarmHour >= 12 ? 'PM' : 'AM';
+          const h12 = p.alarmHour % 12 === 0 ? 12 : p.alarmHour % 12;
+          const timeLabel = `${String(h12).padStart(2, '0')}:${String(p.alarmMinute).padStart(2, '0')} ${period}`;
+          const lobbyUrl = buildSquadLobbyUrl(p.id);
+          return {
+            id: p.id,
+            name: p.title,
+            categoryLabel: `Community Pool · ${p.totalDays || 7}-Day Cycle`,
+            description:
+              p.environmentHint ||
+              `Live accountability pool staking $${p.stakeAmount} ${p.tokenSymbol} before ${timeLabel} daily.`,
+            durationDays: p.totalDays || 7,
+            alarmTimeLabel: timeLabel,
+            alarmHour: p.alarmHour,
+            alarmMinute: p.alarmMinute,
+            stakeAmount: p.stakeAmount,
+            token: p.tokenSymbol === 'SKR' ? 'SKR' : 'USDC',
+            memberCount: Math.max(1, p.participantCount || 1),
+            checkedInPct: 92,
+            totalPot: Math.max(p.stakeAmount, p.totalStaked || p.stakeAmount),
+            slashedPot: p.slashedPotAvailable || 0,
+            blinkUrl: lobbyUrl,
+            lobbyUrl,
+            feed: [],
+          };
+        });
+        setServerPools(mapped);
+      })
+      .catch(() => {
+        // fallback to local squads seamlessly
+      });
+
+    fetch('/api/hunts')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { hunts?: GeoHuntRecord[] } | null) => {
+        if (cancelled) return;
+        if (data && Array.isArray(data.hunts)) {
+          setExploreHunts(data.hunts);
+        }
+        setHuntsLoading(false);
+      })
+      .catch(() => {
+        if (!cancelled) setHuntsLoading(false);
+      });
+
+    fetch('/api/step-stake/pools?visibility=community')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { pools?: StepStakePool[] } | null) => {
+        if (cancelled) return;
+        if (data && Array.isArray(data.pools)) {
+          setPublicTrackPools(data.pools.filter((p) => p.visibility === 'community'));
+        }
+      })
+      .catch(() => {
+        // leave empty if unavailable
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Merge local squads + live server pools (preserving rich local metadata while surfacing remote pools)
+  const mergedSquads = useMemo(() => {
+    const byId = new Map<string, SquadPool>();
+    for (const s of squads) {
+      const canonicalUrl = buildSquadLobbyUrl(s.id);
+      byId.set(s.id, { ...s, blinkUrl: canonicalUrl, lobbyUrl: canonicalUrl });
+    }
+    for (const sp of serverPools) {
+      const existing = byId.get(sp.id);
+      if (existing) {
+        byId.set(sp.id, {
+          ...existing,
+          memberCount: Math.max(existing.memberCount, sp.memberCount),
+          totalPot: Math.max(existing.totalPot, sp.totalPot),
+          slashedPot: Math.max(existing.slashedPot, sp.slashedPot),
+          blinkUrl: buildSquadLobbyUrl(sp.id),
+          lobbyUrl: buildSquadLobbyUrl(sp.id),
+        });
+      } else {
+        byId.set(sp.id, sp);
+      }
+    }
+    return Array.from(byId.values());
+  }, [squads, serverPools]);
 
   useEffect(() => {
     setAboutExpanded(false);
@@ -448,50 +561,47 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
     }
   }, [openedPoolId]);
 
-  const parsedInvite = useMemo(() => parsePoolInviteInput(searchQuery), [searchQuery]);
-  const isInviteOrLinkQuery = useMemo(() => looksLikePoolInviteOrLink(searchQuery), [searchQuery]);
-
-  const handleResolvePoolLookup = async (rawQuery: string) => {
-    const trimmed = rawQuery.trim();
-    if (!trimmed) return;
-    setResolvingPool(true);
-    setResolveError(null);
-    try {
-      const resp = await fetch(`/api/pools/resolve?q=${encodeURIComponent(trimmed)}`);
-      const body = await resp.json().catch(() => ({}));
-      if (!resp.ok || !body?.pool?.id) {
-        throw new Error(body?.error || 'No accountability pool matched that link or invite code.');
-      }
-      onOpenSquadLobby(String(body.pool.id));
-    } catch (err) {
-      setResolveError(
-        err instanceof Error
-          ? err.message
-          : 'No accountability pool matched that link or invite code.'
-      );
-    } finally {
-      setResolvingPool(false);
-    }
-  };
-
   const q = searchQuery.trim().toLowerCase();
 
   const filteredSquads = useMemo(() => {
-    if (!q) return squads;
-    return squads.filter((s) => {
+    if (!q) return mergedSquads;
+    return mergedSquads.filter((s) => {
       const meta = resolvePoolMeta(s);
-      const code = (s.inviteCode || derivePoolInviteCode(s.id, s.name)).toLowerCase();
       return (
         s.name.toLowerCase().includes(q) ||
         s.token.toLowerCase().includes(q) ||
         s.alarmTimeLabel.toLowerCase().includes(q) ||
-        s.id.toLowerCase().includes(q) ||
-        code.includes(q) ||
         meta.description.toLowerCase().includes(q) ||
         meta.categoryLabel.toLowerCase().includes(q)
       );
     });
-  }, [squads, q]);
+  }, [mergedSquads, q]);
+
+  const filteredPublicTrackPools = useMemo(() => {
+    if (!q) return publicTrackPools;
+    return publicTrackPools.filter((p) => {
+      const meta = ACCOUNTABILITY_TRACKS[p.category];
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.tokenSymbol.toLowerCase().includes(q) ||
+        meta.label.toLowerCase().includes(q) ||
+        meta.shortLabel.toLowerCase().includes(q) ||
+        (p.gymLocationName?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [publicTrackPools, q]);
+
+  const filteredExploreHunts = useMemo(() => {
+    if (!q) return exploreHunts;
+    return exploreHunts.filter(
+      (h) =>
+        h.title.toLowerCase().includes(q) ||
+        h.landmarkName.toLowerCase().includes(q) ||
+        h.loreHint.toLowerCase().includes(q) ||
+        h.tokenSymbol.toLowerCase().includes(q) ||
+        (h.arAsset?.brandName?.toLowerCase().includes(q) ?? false)
+    );
+  }, [exploreHunts, q]);
 
   const filteredPacks = useMemo(() => {
     if (!q) return EXPLORE_HABIT_PACKS;
@@ -504,8 +614,8 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   }, [q]);
 
   const activeSquad = useMemo(
-    () => (openedPoolId ? squads.find((s) => s.id === openedPoolId) || null : null),
-    [squads, openedPoolId]
+    () => (openedPoolId ? mergedSquads.find((s) => s.id === openedPoolId) || null : null),
+    [mergedSquads, openedPoolId]
   );
 
   const activePoolMeta = useMemo(
@@ -552,12 +662,13 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   }, [squads, q, feedSort]);
 
   const handleCopyBlink = async (squad: SquadPool) => {
+    const shareUrl = buildSquadLobbyUrl(squad.id);
     try {
       if (navigator.share) {
         await navigator.share({
           title: `Join ${squad.name} on Actake`,
           text: `Stake $${squad.stakeAmount} ${squad.token} for ${squad.alarmTimeLabel} daily wake-up proof:`,
-          url: squad.blinkUrl,
+          url: shareUrl,
         });
         return;
       }
@@ -565,7 +676,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
       // fallback to clipboard
     }
     try {
-      await navigator.clipboard.writeText(squad.blinkUrl);
+      await navigator.clipboard.writeText(shareUrl);
       setCopiedId(squad.id);
       window.setTimeout(() => setCopiedId(null), 2200);
     } catch {
@@ -573,100 +684,27 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
     }
   };
 
-  const handleCreateSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setCreateError(null);
-    const trimmed = newName.trim();
-    if (trimmed.length < 3) {
-      setCreateError('Give your community pool a name (at least 3 characters).');
-      return;
+  const handleCopyHuntLink = async (hunt: GeoHuntRecord) => {
+    const shareUrl = buildHuntUrl(hunt.id);
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: `Join ${hunt.title} GeoDrop on Actake`,
+          text: `Find the ${hunt.rewardPerChest} ${hunt.tokenSymbol} AR drop near ${hunt.landmarkName}:`,
+          url: shareUrl,
+        });
+        return;
+      }
+    } catch {
+      // fallback to clipboard
     }
-    if (!Number.isFinite(newAmount) || newAmount < 5 || newAmount > 500) {
-      setCreateError('Stake per member must be between $5 and $500.');
-      return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedId(`hunt:${hunt.id}`);
+      window.setTimeout(() => setCopiedId(null), 2200);
+    } catch {
+      // ignore
     }
-
-    const [hStr, mStr] = newTime.split(':');
-    const h = Number(hStr) || 7;
-    const m = Number(mStr) || 0;
-    const period = h >= 12 ? 'PM' : 'AM';
-    const h12 = h % 12 === 0 ? 12 : h % 12;
-    const timeLabel = `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
-
-    const slugId =
-      trimmed
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/(^-|-$)/g, '')
-        .slice(0, 24) + `-${Date.now().toString(36)}`;
-
-    const customDescription =
-      newDescription.trim() ||
-      `Custom accountability squad staking $${newAmount} ${newToken} with a daily ${timeLabel} live camera proof cutoff. Verified members keep their stake and split any slashed balances.`;
-
-    const squad: SquadPool = {
-      id: slugId,
-      inviteCode: derivePoolInviteCode(slugId, trimmed),
-      name: trimmed,
-      categoryLabel: 'Custom Squad · 7-Day Sprint',
-      description: customDescription,
-      verificationRule: `15-min live AI camera window before ${timeLabel} · Randomized daily item check-in.`,
-      durationDays: 7,
-      alarmTimeLabel: timeLabel,
-      alarmHour: h,
-      alarmMinute: m,
-      stakeAmount: newAmount,
-      token: newToken,
-      memberCount: 1,
-      checkedInPct: 100,
-      totalPot: newAmount,
-      slashedPot: 0,
-      blinkUrl: buildSquadBlinkUrl({
-        poolId: slugId,
-        squadName: trimmed,
-        amount: newAmount,
-        token: newToken,
-        alarmTime: timeLabel,
-      }),
-      lobbyUrl: buildSquadLobbyUrl(slugId),
-      members: [
-        {
-          id: `mem-creator-${Date.now()}`,
-          memberName: 'You (Founder)',
-          initials: 'YO',
-          status: 'verified',
-          checkinsCompleted: 1,
-          totalDays: 7,
-          streakDays: 1,
-          stakedAmount: newAmount,
-          lastProofLabel: `Locked $${newAmount} ${newToken} · Pool launched`,
-          likes: 1,
-          fires: 1,
-        },
-      ],
-      feed: [
-        {
-          id: `feed-init-${Date.now()}`,
-          memberName: 'You',
-          initials: 'YO',
-          timeLabel: 'Pool Created',
-          streak: 1,
-          itemVerified: `Locked $${newAmount} ${newToken} · Waiting for community members`,
-          status: 'verified',
-          likes: 1,
-          fires: 1,
-        },
-      ],
-    };
-
-    onCreateSquad(squad);
-    setOpenedPoolId(squad.id);
-    setLeaderboardFilter('all');
-    setPoolRightView('leaderboard');
-    setNewName('');
-    setNewDescription('');
-    setCreateOpen(false);
-    setSection('community');
   };
 
   // DEDICATED FULL-SCREEN POOL DETAIL SCREEN (opens when user clicks any pool)
@@ -687,37 +725,24 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                const code = activeSquad.inviteCode || derivePoolInviteCode(activeSquad.id, activeSquad.name);
-                void navigator.clipboard?.writeText(code).then(() => {
-                  setCopiedCodeId(activeSquad.id);
-                  window.setTimeout(() => setCopiedCodeId(null), 2000);
-                });
-              }}
-              className="min-h-[44px] px-3.5 py-2 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E]/60 hover:bg-[#FFF9F5] text-xs font-mono font-bold text-[#111114] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              {copiedCodeId === activeSquad.id ? (
-                <Check className="w-3.5 h-3.5 text-[#16A34A]" />
-              ) : (
-                <Copy className="w-3.5 h-3.5 text-[#F16A2E]" />
-              )}
-              <span>
-                {copiedCodeId === activeSquad.id
-                  ? 'Code Copied'
-                  : `Code: ${activeSquad.inviteCode || derivePoolInviteCode(activeSquad.id, activeSquad.name)}`}
-              </span>
-            </button>
-            <button
-              type="button"
               onClick={() => void handleCopyBlink(activeSquad)}
-              aria-label={copiedId === activeSquad.id ? 'Pool link copied' : 'Share pool'}
-              title={copiedId === activeSquad.id ? 'Link copied' : 'Share pool'}
-              className="w-11 h-11 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E]/60 hover:bg-[#FFF9F5] text-[#111114] inline-flex items-center justify-center transition-colors shadow-[0_4px_14px_rgba(24,20,18,0.04)] shrink-0"
+              aria-label={copiedId === activeSquad.id ? 'Pool link copied' : 'Copy & share pool app link'}
+              title={buildSquadLobbyUrl(activeSquad.id)}
+              className="min-h-[44px] px-3.5 py-2 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E]/60 hover:bg-[#FFF9F5] text-[#111114] text-xs font-semibold inline-flex items-center gap-2 transition-colors shadow-[0_4px_14px_rgba(24,20,18,0.04)] shrink-0"
             >
               {copiedId === activeSquad.id ? (
-                <Check className="w-4 h-4 text-[#16A34A]" />
+                <>
+                  <Check className="w-4 h-4 text-[#16A34A]" />
+                  <span className="text-[#16A34A]">Copied App Link</span>
+                </>
               ) : (
-                <Share2 className="w-4 h-4 text-[#111114]" />
+                <>
+                  <Link2 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                  <span className="font-mono text-[11px] max-w-[170px] truncate">
+                    {buildSquadLobbyUrl(activeSquad.id).replace(/^https?:\/\//, '')}
+                  </span>
+                  <Share2 className="w-3.5 h-3.5 text-[#6B6663]" />
+                </>
               )}
             </button>
             <button
@@ -1222,23 +1247,20 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
           />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-[#F16A2E]">
-              Explore Habits, Feeds &amp; Pools
+              Explore Habits, Hunts, Feeds &amp; Pools
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#111114] tracking-tight">
-              Explore &amp; Join Stakes
+              Explore Everything
             </h1>
             <p className="text-sm text-[#6B6663] mt-0.5">
-              Start fast from curated habit templates, cheer live proofs, or inspect pool standings.
+              Browse habit templates, live AR GeoDrops hunts, community proofs, and synced stake pools.
             </p>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={() => {
-            setCreateError(null);
-            setCreateOpen(true);
-          }}
+          onClick={onOpenCreateCommunity}
           className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-bold inline-flex items-center gap-2 self-start sm:self-auto whitespace-nowrap transition-colors shadow-sm"
         >
           <Plus className="w-4 h-4" />
@@ -1246,120 +1268,56 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
         </button>
       </div>
 
-      {/* Search Bar (also accepts Pool Links, Blink URLs & Invite Codes) + Tabs */}
-      <div className="space-y-3">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (isInviteOrLinkQuery) {
-                void handleResolvePoolLookup(searchQuery);
-              }
-            }}
-            className="relative flex-1 max-w-lg"
-          >
-            <Search className="w-4 h-4 text-[#877F7A] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                if (resolveError) setResolveError(null);
-              }}
-              placeholder="Search pools, or paste pool link / invite code (e.g. 7AMCLUB)..."
-              aria-label="Search templates, members, or paste pool link or invite code"
-              className="w-full min-h-[44px] pl-11 pr-10 rounded-full bg-white border border-[#EFE2D9] text-sm text-[#111114] placeholder:text-[#9A938E] shadow-[0_4px_14px_rgba(24,20,18,0.04)] focus:outline-none focus:border-[#F16A2E]"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setResolveError(null);
-                }}
-                aria-label="Clear search"
-                className="w-8 h-8 rounded-full hover:bg-[#FFF4EE] flex items-center justify-center text-[#877F7A] hover:text-[#111114] absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </form>
-
-          <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)] self-start overflow-x-auto max-w-full">
-            {(
-              [
-                { id: 'templates', label: `Templates (${filteredPacks.length})` },
-                { id: 'feed', label: 'Social Feed' },
-                { id: 'community', label: `Pools (${filteredSquads.length})` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSection(tab.id)}
-                className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold transition-colors whitespace-nowrap ${
-                  section === tab.id
-                    ? 'bg-[#F16A2E] text-white'
-                    : 'text-[#6B6663] hover:text-[#111114]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+      {/* Search Bar with Clear Action + Unified Explore Tabs (Templates -> Social Feed -> AR Hunts -> Pools) */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-[#877F7A] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search templates, AR hunts, landmarks, or pools..."
+            aria-label="Search templates, AR hunts, landmarks, or pools"
+            className="w-full min-h-[44px] pl-11 pr-10 rounded-full bg-white border border-[#EFE2D9] text-sm text-[#111114] placeholder:text-[#9A938E] shadow-[0_4px_14px_rgba(24,20,18,0.04)] focus:outline-none focus:border-[#F16A2E]"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="w-8 h-8 rounded-full hover:bg-[#FFF4EE] flex items-center justify-center text-[#877F7A] hover:text-[#111114] absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
-        {(isInviteOrLinkQuery || resolveError) && (
-          <div
-            className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
-              resolveError
-                ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
-                : 'bg-white border-[#EFE2D9] text-[#111114] shadow-[0_4px_14px_rgba(24,20,18,0.04)]'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              {resolveError ? (
-                <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0" />
-              ) : (
-                <Link2 className="w-4 h-4 text-[#F16A2E] shrink-0" />
-              )}
-              <div className="min-w-0">
-                {resolveError ? (
-                  <span className="font-semibold">{resolveError}</span>
-                ) : (
-                  <span>
-                    Pool {parsedInvite?.kind === 'url' ? 'link' : 'code'} detected:{' '}
-                    <span className="font-mono font-bold text-[#F16A2E]">
-                      {parsedInvite?.token}
-                    </span>{' '}
-                    — inspect rules, pot, and standings before joining.
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {isInviteOrLinkQuery && (
-              <button
-                type="button"
-                disabled={resolvingPool}
-                onClick={() => void handleResolvePoolLookup(searchQuery)}
-                className="min-h-[40px] px-4 py-1.5 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-              >
-                {resolvingPool ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Resolving...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>Preview Pool Details</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        )}
+        <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)] self-start overflow-x-auto max-w-full">
+          {(
+            [
+              { id: 'templates', label: `Templates (${filteredPacks.length})` },
+              { id: 'feed', label: 'Social Feed' },
+              { id: 'hunts', label: `AR Hunts (${filteredExploreHunts.length})` },
+              {
+                id: 'community',
+                label: `Pools (${filteredSquads.length + filteredPublicTrackPools.length})`,
+              },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSection(tab.id)}
+              className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                section === tab.id
+                  ? 'bg-[#F16A2E] text-white'
+                  : 'text-[#6B6663] hover:text-[#111114]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* SECTION 1 (FIRST TAB): TEMPLATES, RECOMMENDED & TRENDING HABITS */}
@@ -1546,261 +1504,333 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
         </div>
       )}
 
-      {/* SECTION 3 (LAST TAB): SCALABLE COMMUNITY POOLS DIRECTORY — CLICK ANY POOL TO OPEN ITS DEDICATED SCREEN */}
-      {section === 'community' &&
-        (filteredSquads.length === 0 ? (
+      {/* SECTION 3: SYNCED GEODROPS AR HUNTS DIRECTORY */}
+      {section === 'hunts' &&
+        (huntsLoading && exploreHunts.length === 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="actake-card p-6 space-y-4">
+                <div className="h-4 w-32 rounded-lg actake-skeleton" />
+                <div className="h-6 w-3/4 rounded-lg actake-skeleton" />
+                <div className="h-12 w-full rounded-xl actake-skeleton" />
+                <div className="h-11 w-full rounded-full actake-skeleton" />
+              </div>
+            ))}
+          </div>
+        ) : filteredExploreHunts.length === 0 ? (
           <EmptyState
-            showMascot
-            title="No Matching Community Pools"
+            icon={<MapPin className="w-5 h-5" />}
+            title="No Matching AR GeoDrops"
             description={
               q
-                ? `No community pools match “${searchQuery}”. Clear your search or launch a custom pool.`
-                : 'Launch your first accountability pool and invite friends with a single Solana Blink.'
+                ? `No public AR hunts match “${searchQuery}”. Clear the search box to view all active drops.`
+                : 'No public GeoDrops hunts are live right now. Head to the Hunts tab to drop the first one.'
             }
-            ctaLabel={q ? 'Clear Search' : 'Create Community Pool'}
-            onCta={() => (q ? setSearchQuery('') : setCreateOpen(true))}
+            ctaLabel={q ? 'Clear Search' : 'Open Hunts Directory'}
+            onCta={() => (q ? setSearchQuery('') : onOpenHunt?.(''))}
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {filteredSquads.map((sq) => {
-              const sqMeta = resolvePoolMeta(sq);
-              const verifiedCount = sqMeta.members.filter((m) => m.status === 'verified').length;
-              const slashedCount = sqMeta.members.filter((m) => m.status === 'slashed').length;
-              return (
-                <button
-                  key={sq.id}
-                  type="button"
-                  onClick={() => {
-                    setOpenedPoolId(sq.id);
-                    setLeaderboardFilter('all');
-                    setPoolRightView('leaderboard');
-                  }}
-                  className="actake-card group text-left p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.1)] transition-all"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-bold text-[#F16A2E]">
-                          {sqMeta.categoryLabel} · Code{' '}
-                          <span className="font-mono text-[#111114]">
-                            {sq.inviteCode || derivePoolInviteCode(sq.id, sq.name)}
-                          </span>
-                        </div>
-                        <h3 className="font-display text-lg font-extrabold text-[#111114] group-hover:text-[#F16A2E] transition-colors mt-0.5">
-                          {sq.name}
-                        </h3>
+            {filteredExploreHunts.map((hunt) => (
+              <div
+                key={hunt.id}
+                className="actake-card p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 transition-all"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#F16A2E] inline-flex items-center gap-1.5 max-w-full">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{hunt.landmarkName}</span>
                       </div>
-                      <span className="px-2.5 py-1 rounded-full bg-[#ECFDF5] text-[#16A34A] text-[11px] font-bold tabular-nums shrink-0">
-                        {sq.checkedInPct}% on time
-                      </span>
+                      <h3 className="font-display text-lg font-extrabold text-[#111114] mt-0.5 leading-snug">
+                        {hunt.title}
+                      </h3>
                     </div>
-
-                    <p className="text-xs text-[#6B6663] leading-relaxed line-clamp-3">
-                      {sqMeta.description}
-                    </p>
-
-                    <div className="grid grid-cols-2 gap-2 pt-1 tabular-nums">
-                      <div className="rounded-xl bg-[#FFF8F4] border border-[#F2E3DA] px-3 py-2">
-                        <div className="text-[10px] font-semibold text-[#877F7A]">
-                          Pool Pot · Stake
-                        </div>
-                        <div className="text-xs font-extrabold text-[#111114] mt-0.5">
-                          ${sq.totalPot} · ${sq.stakeAmount} {sq.token}
-                        </div>
-                      </div>
-                      <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2">
-                        <div className="text-[10px] font-semibold text-[#991B1B]">
-                          Slashed Bonus
-                        </div>
-                        <div className="text-xs font-extrabold text-[#DC2626] mt-0.5">
-                          +${sq.slashedPot} {sq.token}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#6B6663] tabular-nums">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-[#F16A2E]" />
-                          <span>Daily {sq.alarmTimeLabel}</span>
-                        </span>
-                        <span>
-                          {verifiedCount} verified · {slashedCount} slashed
+                    <div className="text-right shrink-0 tabular-nums">
+                      <div className="font-display text-xl font-extrabold text-[#111114]">
+                        {hunt.tokenSymbol === 'USDC' ? '$' : ''}
+                        {hunt.rewardPerChest}
+                        <span className="text-[11px] font-mono text-[#6B6663] ml-0.5">
+                          {hunt.tokenSymbol}
                         </span>
                       </div>
-                      <div className="h-1.5 w-full rounded-full bg-[#F7ECE6] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-[#16A34A]"
-                          style={{ width: `${sq.checkedInPct}%` }}
-                        />
-                      </div>
+                      <div className="text-[11px] text-[#6B6663]">per drop</div>
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-[#F4ECE7] flex items-center justify-between gap-2 text-xs">
-                    <span className="text-[#6B6663] font-medium tabular-nums inline-flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-[#877F7A]" />
-                      <span>{sq.memberCount} members</span>
+                  <p className="text-xs text-[#6B6663] leading-relaxed line-clamp-3">
+                    {hunt.loreHint}
+                  </p>
+
+                  <div className="pt-2 border-t border-[#F4ECE7] flex items-center justify-between text-[11px] text-[#6B6663] tabular-nums">
+                    <span className="font-mono font-semibold text-[#111114]">
+                      {hunt.claimsRemaining}/{hunt.totalChests} left · {hunt.radiusMeters}m zone
                     </span>
-                    <span className="font-bold text-[#111114] group-hover:text-[#F16A2E] inline-flex items-center gap-1 transition-colors">
-                      <span>View Leaderboard</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </span>
+                    <span>{hunt.participants.length} joined</span>
                   </div>
-                </button>
-              );
-            })}
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenHunt?.(hunt.id)}
+                    className="flex-1 min-h-[44px] px-4 rounded-full bg-[#F16A2E] hover:bg-[#DC5A20] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Open Hunt Map</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyHuntLink(hunt)}
+                    aria-label={copiedId === `hunt:${hunt.id}` ? 'Hunt link copied' : 'Share hunt app link'}
+                    title={buildHuntUrl(hunt.id)}
+                    className="w-11 h-11 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] flex items-center justify-center shrink-0 transition-colors"
+                  >
+                    {copiedId === `hunt:${hunt.id}` ? (
+                      <Check className="w-4 h-4 text-[#16A34A]" />
+                    ) : (
+                      <Share2 className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         ))}
 
-      {/* Create Community Pool Modal */}
-      {createOpen && (
-        <div
-          onClick={() => setCreateOpen(false)}
-          className="fixed inset-0 z-50 bg-[#111114]/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-t-[28px] sm:rounded-[28px] bg-white p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-extrabold text-[#111114]">
-                Launch Community Stake Pool
-              </h3>
-              <button
-                type="button"
-                aria-label="Close create pool modal"
-                onClick={() => setCreateOpen(false)}
-                className="w-11 h-11 rounded-full bg-[#FFF4EE] hover:bg-[#FFE5D6] flex items-center justify-center text-[#111114] transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateSubmit} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="pool-name-input"
-                  className="block text-xs font-semibold text-[#111114] mb-1"
-                >
-                  Community Name
-                </label>
-                <input
-                  id="pool-name-input"
-                  type="text"
-                  required
-                  value={newName}
-                  onChange={(e) => {
-                    setCreateError(null);
-                    setNewName(e.target.value);
-                  }}
-                  placeholder="e.g., 6AM Founders Sprint"
-                  className="w-full min-h-[46px] rounded-2xl bg-[#FFF8F4] border border-[#F2E3DA] px-4 py-2.5 text-sm focus:outline-none focus:border-[#F16A2E]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="pool-description-input"
-                  className="block text-xs font-semibold text-[#111114] mb-1"
-                >
-                  What is this pool about?
-                </label>
-                <textarea
-                  id="pool-description-input"
-                  rows={2}
-                  value={newDescription}
-                  onChange={(e) => setNewDescription(e.target.value)}
-                  placeholder="Describe the daily routine, proof goal, and who should join..."
-                  className="w-full rounded-2xl bg-[#FFF8F4] border border-[#F2E3DA] px-4 py-2.5 text-sm focus:outline-none focus:border-[#F16A2E] resize-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="pool-time-input"
-                    className="block text-xs font-semibold text-[#111114] mb-1"
-                  >
-                    Daily Cutoff Time
-                  </label>
-                  <input
-                    id="pool-time-input"
-                    type="time"
-                    value={newTime}
-                    onChange={(e) => setNewTime(e.target.value)}
-                    className="w-full min-h-[46px] rounded-2xl bg-[#FFF8F4] border border-[#F2E3DA] px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:border-[#F16A2E]"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="pool-amount-input"
-                    className="block text-xs font-semibold text-[#111114] mb-1"
-                  >
-                    Stake Per Member
-                  </label>
-                  <input
-                    id="pool-amount-input"
-                    type="number"
-                    min={5}
-                    max={500}
-                    value={newAmount}
-                    onChange={(e) => {
-                      setCreateError(null);
-                      setNewAmount(Number(e.target.value));
-                    }}
-                    className="w-full min-h-[46px] rounded-2xl bg-[#FFF8F4] border border-[#F2E3DA] px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:border-[#F16A2E]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="text-xs font-semibold text-[#111114] mb-1.5">Pool Token</div>
-                <div className="grid grid-cols-2 gap-2">
-                  {(['USDC', 'SKR'] as TokenType[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setNewToken(t)}
-                      className={`min-h-[44px] rounded-full text-xs font-bold transition-colors ${
-                        newToken === t
-                          ? 'bg-[#111114] text-white'
-                          : 'bg-[#FFF4EE] text-[#111114] hover:bg-[#FFE5D6]'
-                      }`}
-                    >
-                      {t === 'SKR' ? 'SKR (0% Fee)' : 'USDC (SPL)'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {createError && (
-                <div
-                  role="alert"
-                  className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs text-[#991B1B] flex items-center gap-2"
-                >
-                  <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0" />
-                  <span>{createError}</span>
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
+      {/* SECTION 4 (LAST TAB): SCALABLE COMMUNITY POOLS DIRECTORY — PUBLIC HABIT STAKES + PUBLIC TRACK POOLS */}
+      {section === 'community' && (
+        <div className="space-y-5">
+          {/* Sub-filter chips: All | Habit Stakes | Track Pools */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)]">
+              {(
+                [
+                  {
+                    id: 'all',
+                    label: `All (${filteredSquads.length + filteredPublicTrackPools.length})`,
+                  },
+                  { id: 'habit', label: `Habit Stakes (${filteredSquads.length})` },
+                  { id: 'track', label: `Track Pools (${filteredPublicTrackPools.length})` },
+                ] as const
+              ).map((chip) => (
                 <button
+                  key={chip.id}
                   type="button"
-                  onClick={() => setCreateOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-full text-sm font-medium text-[#6B6663] hover:bg-[#FFF4EE]"
+                  onClick={() => setPoolKindFilter(chip.id)}
+                  className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-colors ${
+                    poolKindFilter === chip.id
+                      ? 'bg-[#111114] text-white'
+                      : 'text-[#6B6663] hover:text-[#111114]'
+                  }`}
                 >
-                  Cancel
+                  {chip.label}
                 </button>
-                <button
-                  type="submit"
-                  className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#F16A2E] text-white text-sm font-bold hover:bg-[#DC5A20]"
-                >
-                  Create &amp; Generate Blink
-                </button>
-              </div>
-            </form>
+              ))}
+            </div>
           </div>
+
+          {(poolKindFilter === 'all' &&
+            filteredSquads.length === 0 &&
+            filteredPublicTrackPools.length === 0) ||
+          (poolKindFilter === 'habit' && filteredSquads.length === 0) ||
+          (poolKindFilter === 'track' && filteredPublicTrackPools.length === 0) ? (
+            <EmptyState
+              showMascot
+              title="No Matching Public Pools"
+              description={
+                q
+                  ? `No public pools match “${searchQuery}”. Clear your search or launch a custom pool.`
+                  : 'Launch a Public Habit Stake or Public Track Pool and invite friends on Solana.'
+              }
+              ctaLabel={q ? 'Clear Search' : 'Create Community Pool'}
+              onCta={() => (q ? setSearchQuery('') : onOpenCreateCommunity())}
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {/* Public Track Pools (Steps, Gym, Study) */}
+              {(poolKindFilter === 'all' || poolKindFilter === 'track') &&
+                filteredPublicTrackPools.map((tp) => {
+                  const meta = ACCOUNTABILITY_TRACKS[tp.category];
+                  const TrackIcon =
+                    tp.category === 0 ? Footprints : tp.category === 1 ? Dumbbell : BookOpen;
+                  return (
+                    <button
+                      key={`track-${tp.id}`}
+                      type="button"
+                      onClick={() => onOpenTrackPool?.(tp.id)}
+                      className="actake-card group text-left p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.1)] transition-all"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-[#F16A2E] inline-flex items-center gap-1.5">
+                              <TrackIcon className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Public {meta.shortLabel} Track ·{' '}
+                                {tp.durationDays === 1 ? 'Once' : `${tp.durationDays}d`}
+                              </span>
+                            </div>
+                            <h3 className="font-display text-lg font-extrabold text-[#111114] group-hover:text-[#F16A2E] transition-colors mt-0.5">
+                              {tp.title}
+                            </h3>
+                          </div>
+                          <span className="px-2.5 py-1 rounded-full bg-[#FFF3EC] text-[#F16A2E] text-[11px] font-bold inline-flex items-center gap-1 shrink-0">
+                            <Globe className="w-3 h-3" />
+                            <span>Public</span>
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-[#6B6663] leading-relaxed">
+                          Daily target:{' '}
+                          <strong className="text-[#111114] font-mono">
+                            {tp.targetMetric.toLocaleString()} {meta.unitShort}
+                          </strong>
+                          {tp.gymLocationName ? ` · ${tp.gymLocationName}` : ''}
+                        </p>
+
+                        <div className="grid grid-cols-2 gap-2 pt-1 tabular-nums">
+                          <div className="rounded-xl bg-[#FFF8F4] border border-[#F2E3DA] px-3 py-2">
+                            <div className="text-[10px] font-semibold text-[#877F7A]">
+                              Buy-In · {tp.durationDays === 1 ? 'Once' : `${tp.durationDays}d`}
+                            </div>
+                            <div className="text-xs font-extrabold text-[#111114] mt-0.5 font-mono">
+                              ${tp.stakeAmount} {tp.tokenSymbol}
+                            </div>
+                            <div className="text-[10px] font-mono text-[#16A34A] font-semibold mt-0.5">
+                              ${tp.dailyPrincipal.toFixed(2)}/day unlock
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#ECFDF5] border border-[#BBF7D0] px-3 py-2">
+                            <div className="text-[10px] font-semibold text-[#166534]">
+                              Forfeited Bonus Pot
+                            </div>
+                            <div className="text-xs font-extrabold text-[#16A34A] mt-0.5 font-mono">
+                              +${tp.forfeitedVaultBalance.toFixed(2)} {tp.tokenSymbol}
+                            </div>
+                            <div className="text-[10px] text-[#166534] mt-0.5">
+                              {tp.activeParticipants}/{tp.totalParticipants} survivors
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-[#F4ECE7] flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[#6B6663] font-medium tabular-nums inline-flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-[#877F7A]" />
+                          <span>{tp.totalParticipants} staked</span>
+                        </span>
+                        <span className="font-bold text-[#111114] group-hover:text-[#F16A2E] inline-flex items-center gap-1 transition-colors">
+                          <span>Open &amp; Join Track Pool</span>
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+
+              {/* Public Habit Stake Pools */}
+              {(poolKindFilter === 'all' || poolKindFilter === 'habit') &&
+                filteredSquads.map((sq) => {
+                  const sqMeta = resolvePoolMeta(sq);
+                  const verifiedCount = sqMeta.members.filter((m) => m.status === 'verified').length;
+                  const slashedCount = sqMeta.members.filter((m) => m.status === 'slashed').length;
+                  const dailySplit = calculateDailyPayoutBreakdown({
+                    totalStake: sq.stakeAmount,
+                    totalDays: sqMeta.durationDays,
+                    token: sq.token,
+                    visibility: 'community',
+                  });
+                  return (
+                    <button
+                      key={sq.id}
+                      type="button"
+                      onClick={() => {
+                        setOpenedPoolId(sq.id);
+                        setLeaderboardFilter('all');
+                        setPoolRightView('leaderboard');
+                      }}
+                      className="actake-card group text-left p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.1)] transition-all"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-[#F16A2E]">
+                              {sqMeta.categoryLabel}
+                            </div>
+                            <h3 className="font-display text-lg font-extrabold text-[#111114] group-hover:text-[#F16A2E] transition-colors mt-0.5">
+                              {sq.name}
+                            </h3>
+                          </div>
+                          <span className="px-2.5 py-1 rounded-full bg-[#ECFDF5] text-[#16A34A] text-[11px] font-bold tabular-nums shrink-0">
+                            {sq.checkedInPct}% on time
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-[#6B6663] leading-relaxed line-clamp-3">
+                          {sqMeta.description}
+                        </p>
+
+                        <div className="grid grid-cols-2 gap-2 pt-1 tabular-nums">
+                          <div className="rounded-xl bg-[#FFF8F4] border border-[#F2E3DA] px-3 py-2">
+                            <div className="text-[10px] font-semibold text-[#877F7A]">
+                              Buy-In · {sqMeta.durationDays === 1 ? 'Once' : `${sqMeta.durationDays}d`}
+                            </div>
+                            <div className="text-xs font-extrabold text-[#111114] mt-0.5 font-mono">
+                              ${sq.stakeAmount} {sq.token}
+                            </div>
+                            <div className="text-[10px] font-mono text-[#16A34A] font-semibold mt-0.5">
+                              ${dailySplit.baseDailyPrincipal.toFixed(2)}/day unlock
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2">
+                            <div className="text-[10px] font-semibold text-[#991B1B]">
+                              Pot · Slashed Bonus
+                            </div>
+                            <div className="text-xs font-extrabold text-[#DC2626] mt-0.5 font-mono">
+                              ${sq.totalPot} · +${sq.slashedPot}
+                            </div>
+                            <div className="text-[10px] text-[#991B1B] mt-0.5">
+                              {sq.token} pool
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] text-[#6B6663] tabular-nums">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-[#F16A2E]" />
+                              <span>Daily {sq.alarmTimeLabel}</span>
+                            </span>
+                            <span>
+                              {verifiedCount} verified · {slashedCount} slashed
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-[#F7ECE6] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-[#16A34A]"
+                              style={{ width: `${sq.checkedInPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-[#F4ECE7] flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[#6B6663] font-medium tabular-nums inline-flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-[#877F7A]" />
+                          <span>{sq.memberCount} members</span>
+                        </span>
+                        <span className="font-bold text-[#111114] group-hover:text-[#F16A2E] inline-flex items-center gap-1 transition-colors">
+                          <span>View &amp; Join</span>
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
         </div>
       )}
     </div>

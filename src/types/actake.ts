@@ -4,8 +4,6 @@ export type AppTab = 'home' | 'missions' | 'hunts' | 'squads' | 'history' | 'set
 
 export type AlarmSoundId = 'mayhem' | 'siren' | 'rooster' | 'baby' | 'buzzer';
 
-export type MascotThemeId = 'modern-minimalist' | 'retro-pixel' | 'playful-3d';
-
 export interface HabitCategory {
   id: string;
   name: string;
@@ -43,10 +41,14 @@ export interface StakeCommitment {
   recentBlockhash: string;
   createdAt: number;
   status: 'locked' | 'ringing' | 'verified' | 'claimed' | 'slashed';
-  poolId?: string;
-  inviteCode?: string;
-  totalDays?: number;
+  visibility?: 'solo' | 'community';
+  poolName?: string;
   squadName?: string;
+  totalDays?: number;
+  completedDays?: number;
+  dailyPrincipal?: number;
+  claimedPrincipalTotal?: number;
+  recurrencePattern?: 'once' | 'daily' | 'weekdays';
   slashedBonusEstimate: number;
 }
 
@@ -92,17 +94,29 @@ export interface CelebrationReceipt {
   claimTxSignature?: string;
   claimOnchainConfirmed?: boolean;
   claimExplorerUrl?: string;
+  claimSolscanUrl?: string;
+  payoutTxSignature?: string | null;
+  payoutSolscanUrl?: string | null;
+  payoutExplorerUrl?: string | null;
+  payoutStatus?: 'disbursed' | 'claim_verified_escrow_unconfigured' | 'escrow_insufficient_funds';
+  payoutDetail?: string;
   photoSha256: string;
   oracleSignature: string;
   escrowPda: string;
   blinkUrl: string;
   claimed: boolean;
   confirmationMs: number;
+  dayIndex?: number;
+  totalDays?: number;
+  isFinalDay?: boolean;
 }
 
 export interface HistoryEntry {
   id: string;
   dateIso: string;
+  kind?: 'habit' | 'hunt';
+  huntId?: string;
+  landmarkName?: string;
   habitTitle: string;
   verifiedItem: string;
   token: TokenType;
@@ -110,6 +124,9 @@ export interface HistoryEntry {
   bonus: number;
   totalPayout: number;
   txSignature: string;
+  payoutTxSignature?: string | null;
+  payoutSolscanUrl?: string | null;
+  payoutStatus?: 'disbursed' | 'claim_verified_escrow_unconfigured' | 'escrow_insufficient_funds';
   settledAsset?: 'USDC' | 'SOL';
   settledAmount?: number;
   settledDestination?: string;
@@ -117,6 +134,85 @@ export interface HistoryEntry {
   explorerUrl?: string;
   solscanUrl?: string;
   status: 'claimed' | 'verified' | 'slashed';
+}
+
+export interface ContestantStatsRecord {
+  walletPubkey: string;
+  displayName: string;
+  initials: string;
+  isCurrentUser: boolean;
+  rank: number;
+  completionPct: number;
+  checkinsCompleted: number;
+  expectedCheckins: number;
+  huntsClaimed: number;
+  huntsJoined: number;
+  activePools: number;
+  streakDays: number;
+  totalEarnedUsd: number;
+  slashedCount: number;
+  lastActiveAt: string | null;
+}
+
+export interface SyncedHuntClaimRecord {
+  id: string;
+  huntId: string;
+  huntTitle: string;
+  landmarkName: string;
+  hunterPubkey: string;
+  rewardAmount: number;
+  tokenSymbol: TokenType;
+  claimTxSignature: string;
+  claimedAt: string;
+  arAssetKind: string;
+}
+
+export interface SyncedServerCheckinRecord {
+  id: string;
+  poolId: string;
+  poolTitle: string;
+  userPubkey: string;
+  tokenSymbol: TokenType;
+  detectedItem: string;
+  confidence: number;
+  txSignature: string;
+  createdAt: string;
+}
+
+export interface SyncedServerSettlementRecord {
+  id: string;
+  poolId: string;
+  poolTitle: string;
+  userPubkey: string;
+  tokenSymbol: TokenType;
+  principalAmount: number;
+  slashedBonus: number;
+  protocolFee: number;
+  totalPayout: number;
+  txSignature: string;
+  settledAt: string;
+}
+
+export interface StatsSummaryResponse {
+  storageMode: 'supabase' | 'memory';
+  syncedAt: string;
+  totalContestants: number;
+  averageCompletionPct: number;
+  contestants: ContestantStatsRecord[];
+  userStats: {
+    walletPubkey: string | null;
+    rank: number | null;
+    completionPct: number;
+    checkinsCompleted: number;
+    huntsClaimed: number;
+    huntsJoined: number;
+    huntRewardsTotal: number;
+    activePools: number;
+    streakDays: number;
+  };
+  userHuntClaims: SyncedHuntClaimRecord[];
+  userServerCheckins: SyncedServerCheckinRecord[];
+  userServerSettlements: SyncedServerSettlementRecord[];
 }
 
 export interface SquadFeedItem {
@@ -152,7 +248,6 @@ export interface SquadMemberStanding {
 
 export interface SquadPool {
   id: string;
-  inviteCode?: string;
   name: string;
   description?: string;
   categoryLabel?: string;
@@ -172,23 +267,6 @@ export interface SquadPool {
   lobbyUrl?: string;
   members?: SquadMemberStanding[];
   feed: SquadFeedItem[];
-}
-
-export interface PoolTractionSummary {
-  poolId: string;
-  inviteCode: string;
-  title: string;
-  totalMembers: number;
-  verifiedCount: number;
-  activeCount: number;
-  slashedCount: number;
-  checkedInPct: number;
-  totalStaked: number;
-  slashedPotAvailable: number;
-  tokenSymbol: TokenType;
-  alarmHour: number;
-  alarmMinute: number;
-  totalDays: number;
 }
 
 export interface LiveCheckinRecord {
@@ -250,6 +328,7 @@ export type WalletConnectionKind = 'pollar' | 'mwa' | 'wallet-standard' | 'brows
 export interface WalletSession {
   publicKey: string;
   walletName: string;
+  username?: string;
   connectionKind: WalletConnectionKind;
   authToken: string;
   siwsSignature: string;
