@@ -7,11 +7,11 @@
   <img src="https://img.shields.io/badge/✓%20ACTAKE-Social%20Accountability%20%26%20AR%20GeoDrops-F16A2E?style=for-the-badge&labelColor=111114" alt="Actake Protocol" height="44" />
 </h1>
  <h1> core integrations easy link to integration: </h1>
- <h2> pollar intergration </h2>
+ 
  <h3><a href="https://github.com/emyrax/Actake/blob/main/src/solana/pollarBridge.ts"></a> pollar</h3>
   <h3><a href="https://github.com/emyrax/Actake/blob/main/src/context/ActakePollarProvider.tsx"></a>pollar 2</h3>
    <h3><a href="https://github.com/emyrax/Actake/blob/main/src/solana/pollarBridge.ts"></a> pollar</h3>
-   <h2> supabase intergration </h2>
+  
  <h3><a href="https://github.com/emyrax/Actake/tree/main/supabase"></a> supabase </h3>
   
 <h3>
