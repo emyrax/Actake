@@ -281,17 +281,33 @@ export const ReadinessDrawer: React.FC<ReadinessDrawerProps> = ({
                   </span>
                   <StatusText
                     ok={Boolean(report?.supabase.reachable)}
-                    okLabel="PostgreSQL Live"
-                    warnLabel={report?.supabase.configured ? 'Run Schema SQL' : 'Memory Mode'}
+                    okLabel={
+                      report?.supabase.mode === 'public-fallback'
+                        ? 'Public Client Mode'
+                        : 'PostgreSQL Live'
+                    }
+                    warnLabel={
+                      report?.supabase.detail && /schema\.sql|tables have not been created/i.test(report.supabase.detail)
+                        ? 'Run Schema SQL'
+                        : 'Memory Mode'
+                    }
                   />
                 </div>
                 <p className="text-xs text-[#6B6663]">
                   {report?.supabase.reachable
-                    ? 'Pools, participants, check-ins, and settlements persist in Supabase.'
+                    ? report.supabase.mode === 'public-fallback'
+                      ? report.supabase.detail ||
+                        'Running in public Supabase client fallback mode.'
+                      : 'Pools, participants, check-ins, and settlements persist in Supabase.'
                     : report?.supabase.detail ||
-                      'Add SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY in environment variables.'}
+                      'Add SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_ANON_KEY) in environment variables.'}
                 </p>
-                {report?.supabase.configured && !report?.supabase.reachable && (
+                {report?.supabase.configured &&
+                  !report?.supabase.reachable &&
+                  Boolean(
+                    report?.supabase.detail &&
+                      /schema\.sql|tables have not been created/i.test(report.supabase.detail)
+                  ) && (
                   <button
                     type="button"
                     onClick={async () => {

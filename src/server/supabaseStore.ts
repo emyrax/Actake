@@ -1,5 +1,12 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import {
+  getServerSupabaseClient,
+  getSupabaseModeSummary,
+  isSupabaseAuthKeyError,
+  markSupabaseKeyRejected,
+  type SupabaseClientMode,
+} from './supabaseClient.ts';
 
 export type PoolTokenSymbol = 'USDC' | 'SKR';
 
@@ -112,9 +119,9 @@ export interface TreasuryConfigInput {
 const USDC_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
 const SKR_MINT = 'SKR1111111111111111111111111111111111111111';
 
-let supabaseClient: SupabaseClient | null | undefined = undefined;
 let supabaseSchemaMissingUntil = 0;
 let loggedSchemaNotice = false;
+let lastUsedClientMode: 'service-role' | 'public' = 'service-role';
 
 function isMissingSchemaError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
@@ -129,8 +136,13 @@ function isMissingSchemaError(err: { code?: string; message?: string } | null | 
 
 function handleSupabaseQueryError(
   context: string,
-  err: { code?: string; message?: string } | null | undefined
+  err: { code?: string; message?: string; status?: number } | null | undefined,
+  attemptedMode: 'service-role' | 'public' = lastUsedClientMode
 ): void {
+  if (isSupabaseAuthKeyError(err)) {
+    markSupabaseKeyRejected(attemptedMode, err);
+    return;
+  }
   if (isMissingSchemaError(err)) {
     // Back off Supabase table queries for 30s so the app runs cleanly on memory fallback
     // until the user executes supabase/schema.sql in their Supabase SQL Editor.
@@ -147,22 +159,17 @@ function handleSupabaseQueryError(
 }
 
 function getSupabase(options?: { bypassSchemaBackoff?: boolean }): SupabaseClient | null {
-  if (supabaseClient === undefined) {
-    const url = process.env.SUPABASE_URL?.trim();
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-    if (!url || !key) {
-      supabaseClient = null;
-      return null;
-    }
-    supabaseClient = createClient(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-  if (!supabaseClient) return null;
+  const resolved = getServerSupabaseClient();
+  if (!resolved.client || resolved.mode === 'memory') return null;
   if (!options?.bypassSchemaBackoff && Date.now() < supabaseSchemaMissingUntil) {
     return null;
   }
-  return supabaseClient;
+  lastUsedClientMode = resolved.mode;
+  return resolved.client;
+}
+
+export function getSupabaseClientMode(): SupabaseClientMode {
+  return getServerSupabaseClient().mode;
 }
 
 export function isSupabaseActive(): boolean {
@@ -1203,53 +1210,115 @@ const memorySettlements: StoredSettlement[] = [];
 export async function checkSupabaseHealth(): Promise<{
   configured: boolean;
   reachable: boolean;
-  mode: 'postgresql' | 'memory-fallback';
+  mode: 'postgresql' | 'public-fallback' | 'memory-fallback';
+  clientMode: SupabaseClientMode;
   detail?: string;
 }> {
-  const sb = getSupabase({ bypassSchemaBackoff: true });
-  if (!sb) {
-    return {
-      configured: false,
-      reachable: false,
-      mode: 'memory-fallback',
-      detail: 'SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — using local memory fallback.',
-    };
-  }
-  try {
-    const { error } = await sb.from('pools').select('id').limit(1);
-    if (error) {
-      if (isMissingSchemaError(error)) {
-        supabaseSchemaMissingUntil = Date.now() + 30_000;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const resolved = getServerSupabaseClient();
+    const summary = getSupabaseModeSummary();
+
+    if (!resolved.client || resolved.mode === 'memory') {
+      return {
+        configured: summary.configured,
+        reachable: false,
+        mode: 'memory-fallback',
+        clientMode: 'memory',
+        detail: resolved.reason,
+      };
+    }
+
+    lastUsedClientMode = resolved.mode;
+
+    try {
+      const { error } = await resolved.client.from('pools').select('id').limit(1);
+      if (error) {
+        if (isSupabaseAuthKeyError(error)) {
+          const nextMode = markSupabaseKeyRejected(resolved.mode, error);
+          if (nextMode === 'public' && resolved.mode === 'service-role') {
+            continue; // Immediately verify the public Supabase client fallback
+          }
+          const updated = getServerSupabaseClient();
+          return {
+            configured: summary.configured,
+            reachable: false,
+            mode: 'memory-fallback',
+            clientMode: updated.mode,
+            detail: updated.reason,
+          };
+        }
+
+        if (isMissingSchemaError(error)) {
+          supabaseSchemaMissingUntil = Date.now() + 30_000;
+          return {
+            configured: true,
+            reachable: false,
+            mode: 'memory-fallback',
+            clientMode: resolved.mode,
+            detail:
+              'Supabase is connected, but tables have not been created yet. Run supabase/schema.sql in your Supabase SQL Editor.',
+          };
+        }
+
         return {
           configured: true,
           reachable: false,
           mode: 'memory-fallback',
-          detail:
-            'Supabase is connected, but tables have not been created yet. Run supabase/schema.sql in your Supabase SQL Editor.',
+          clientMode: resolved.mode,
+          detail: `Connected to Supabase (${resolved.mode}), but schema check returned: ${error.message}`,
+        };
+      }
+
+      // Schema exists and key succeeded! Clear any backoff.
+      supabaseSchemaMissingUntil = 0;
+      if (resolved.mode === 'public') {
+        return {
+          configured: true,
+          reachable: true,
+          mode: 'public-fallback',
+          clientMode: 'public',
+          detail: resolved.reason,
         };
       }
       return {
         configured: true,
+        reachable: true,
+        mode: 'postgresql',
+        clientMode: 'service-role',
+      };
+    } catch (err) {
+      if (isSupabaseAuthKeyError(err)) {
+        const nextMode = markSupabaseKeyRejected(resolved.mode, err);
+        if (nextMode === 'public' && resolved.mode === 'service-role') {
+          continue;
+        }
+        const updated = getServerSupabaseClient();
+        return {
+          configured: summary.configured,
+          reachable: false,
+          mode: 'memory-fallback',
+          clientMode: updated.mode,
+          detail: updated.reason,
+        };
+      }
+      return {
+        configured: summary.configured,
         reachable: false,
         mode: 'memory-fallback',
-        detail: `Connected to Supabase, but schema check returned: ${error.message}`,
+        clientMode: resolved.mode,
+        detail: err instanceof Error ? err.message : 'Unable to reach Supabase host.',
       };
     }
-    // Schema exists! Immediately clear any backoff so queries switch straight to PostgreSQL.
-    supabaseSchemaMissingUntil = 0;
-    return {
-      configured: true,
-      reachable: true,
-      mode: 'postgresql',
-    };
-  } catch (err) {
-    return {
-      configured: true,
-      reachable: false,
-      mode: 'memory-fallback',
-      detail: err instanceof Error ? err.message : 'Unable to reach Supabase host.',
-    };
   }
+
+  const finalResolution = getServerSupabaseClient();
+  return {
+    configured: getSupabaseModeSummary().configured,
+    reachable: false,
+    mode: 'memory-fallback',
+    clientMode: finalResolution.mode,
+    detail: finalResolution.reason,
+  };
 }
 
 export async function computePoolSettlementQuote(params: {
@@ -1378,7 +1447,7 @@ export async function recordPoolSettlement(input: {
   if (sb) {
     try {
       if (pool) {
-        await sb.from('settlements').insert({
+        const { error: settleErr } = await sb.from('settlements').insert({
           pool_id: pool.id,
           user_pubkey: input.userPubkey,
           token_symbol: input.tokenSymbol,
@@ -1390,14 +1459,24 @@ export async function recordPoolSettlement(input: {
           onchain_confirmed: input.onchainConfirmed,
           oracle_signature: input.oracleSignature,
         });
-        await sb
-          .from('participants')
-          .update({ has_claimed: true })
-          .eq('pool_id', pool.id)
-          .eq('user_pubkey', input.userPubkey);
+        if (settleErr) {
+          handleSupabaseQueryError('recordPoolSettlement', settleErr);
+        } else {
+          const { error: partErr } = await sb
+            .from('participants')
+            .update({ has_claimed: true })
+            .eq('pool_id', pool.id)
+            .eq('user_pubkey', input.userPubkey);
+          if (partErr) {
+            handleSupabaseQueryError('recordPoolSettlement.participant', partErr);
+          }
+        }
       }
     } catch (err) {
-      console.warn('Supabase recordPoolSettlement note:', err instanceof Error ? err.message : err);
+      handleSupabaseQueryError(
+        'recordPoolSettlement',
+        err instanceof Error ? { message: err.message } : { message: String(err) }
+      );
     }
   }
 
@@ -1818,10 +1897,13 @@ export async function getAllContestantPoolRecords(): Promise<{
           settlements,
         };
       }
+      if (partRes.error || checkRes.error) {
+        handleSupabaseQueryError('getAllContestantPoolRecords', partRes.error || checkRes.error);
+      }
     } catch (err) {
-      console.warn(
-        'Supabase getAllContestantPoolRecords exception:',
-        err instanceof Error ? err.message : err
+      handleSupabaseQueryError(
+        'getAllContestantPoolRecords',
+        err instanceof Error ? { message: err.message } : { message: String(err) }
       );
     }
   }

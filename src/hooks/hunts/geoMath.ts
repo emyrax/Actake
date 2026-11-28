@@ -1,4 +1,4 @@
-import { GeoCoordinate } from '../../types/geodrops';
+import type { GeoCoordinate } from '../../types/geodrops.ts';
 
 const EARTH_RADIUS_METERS = 6_371_000;
 

@@ -69,6 +69,10 @@ import { alarmAudio } from './utils/alarmAudio';
 import { formatClockTime12h } from './utils/timeUtils';
 import { safeFetchJson } from './utils/safeFetchJson';
 import {
+  fetchPublicActivityFallback,
+  getPublicSupabaseClientState,
+} from './lib/supabasePublicClient';
+import {
   calculateDailyPayoutBreakdown,
   clampRecurringDays,
   formatScheduleLabel,
@@ -362,11 +366,28 @@ export default function App() {
     try {
       const resp = await fetch('/api/activity/live');
       if (!resp.ok) {
+        const publicFallback = await fetchPublicActivityFallback();
+        if (publicFallback) {
+          setGlobalActivity(publicFallback);
+          return;
+        }
         throw new Error(`Activity feed returned HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as GlobalActivitySummary;
+      if (data.storageMode === 'memory' && getPublicSupabaseClientState().active) {
+        const publicFallback = await fetchPublicActivityFallback();
+        if (publicFallback && publicFallback.activePoolsCount > 0) {
+          setGlobalActivity(publicFallback);
+          return;
+        }
+      }
       setGlobalActivity(data);
     } catch (err) {
+      const publicFallback = await fetchPublicActivityFallback();
+      if (publicFallback) {
+        setGlobalActivity(publicFallback);
+        return;
+      }
       setGlobalActivityError(
         err instanceof Error ? err.message : 'Unable to reach live community pulse.'
       );

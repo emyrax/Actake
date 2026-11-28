@@ -1,5 +1,9 @@
-import { TokenType } from '../types/actake';
-import { TOKEN_CONFIGS } from '../solana/actakeEscrow';
+import type { TokenType } from '../types/actake.ts';
+
+const PROTOCOL_FEE_PCT: Record<TokenType, number> = {
+  USDC: 1.5,
+  SKR: 0,
+};
 
 export type StakeVisibility = 'solo' | 'community';
 export type RecurrenceCadence = 'once' | 'daily' | 'weekdays';
@@ -80,7 +84,7 @@ export function calculateDailyPayoutBreakdown(params: {
 
   const estFullCycleBonus = Number((safeStake * bonusRate).toFixed(2));
   const estDailyBonus = Number((estFullCycleBonus / safeDays).toFixed(2));
-  const protocolFeePct = TOKEN_CONFIGS[params.token].protocolFeePct;
+  const protocolFeePct = PROTOCOL_FEE_PCT[params.token] ?? 1.5;
   const dailyGross = principalForDay + estDailyBonus;
   const dailyProtocolFee = Number(((dailyGross * protocolFeePct) / 100).toFixed(4));
   const estNetDailyPayout = Number(Math.max(0, dailyGross - dailyProtocolFee).toFixed(2));

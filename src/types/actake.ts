@@ -393,7 +393,8 @@ export interface SystemReadinessReport {
   supabase: {
     configured: boolean;
     reachable: boolean;
-    mode: 'postgresql' | 'memory-fallback';
+    mode: 'postgresql' | 'public-fallback' | 'memory-fallback';
+    clientMode?: 'service-role' | 'public' | 'memory';
     detail?: string;
   };
   solanaRpc: {

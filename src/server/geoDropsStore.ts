@@ -1,4 +1,4 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import type {
   CreateGeoHuntPayload,
@@ -8,21 +8,27 @@ import type {
   GeoDropTokenSymbol,
   GeoHuntRecord,
 } from '../types/geodrops.ts';
+import {
+  getServerSupabaseClient,
+  isSupabaseAuthKeyError,
+  markSupabaseKeyRejected,
+} from './supabaseClient.ts';
 
-let supabaseClient: SupabaseClient | null = null;
-let supabaseInitDone = false;
+function getGeoDropsSupabase(): {
+  client: SupabaseClient | null;
+  mode: 'service-role' | 'public' | 'memory';
+} {
+  const resolved = getServerSupabaseClient();
+  return { client: resolved.client, mode: resolved.mode };
+}
 
-function getGeoDropsSupabase(): SupabaseClient | null {
-  if (supabaseInitDone) return supabaseClient;
-  supabaseInitDone = true;
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (url && key) {
-    supabaseClient = createClient(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
+function handleGeoDropsSupabaseError(
+  err: unknown,
+  attemptedMode: 'service-role' | 'public'
+): void {
+  if (isSupabaseAuthKeyError(err)) {
+    markSupabaseKeyRejected(attemptedMode, err);
   }
-  return supabaseClient;
 }
 
 const SEED_ESCROW =
@@ -311,8 +317,8 @@ export async function listPublicGeoHunts(): Promise<{
   storageMode: 'supabase' | 'memory';
   hunts: GeoHuntRecord[];
 }> {
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
       const { data: huntRows, error } = await sb
         .from('geo_hunts')
@@ -321,15 +327,19 @@ export async function listPublicGeoHunts(): Promise<{
         .order('created_at', { ascending: false })
         .limit(50);
 
-      if (!error && Array.isArray(huntRows)) {
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      } else if (Array.isArray(huntRows)) {
         const huntIds = huntRows.map((h) => h.id);
         let participantRows: SupabaseParticipantRow[] = [];
         if (huntIds.length > 0) {
-          const { data: pRows } = await sb
+          const { data: pRows, error: pErr } = await sb
             .from('hunt_participants')
             .select('hunt_id, wallet_pubkey, has_claimed')
             .in('hunt_id', huntIds);
-          if (Array.isArray(pRows)) {
+          if (pErr) {
+            handleGeoDropsSupabaseError(pErr, mode);
+          } else if (Array.isArray(pRows)) {
             participantRows = pRows as SupabaseParticipantRow[];
           }
         }
@@ -341,7 +351,8 @@ export async function listPublicGeoHunts(): Promise<{
           return { storageMode: 'supabase', hunts: hydrated };
         }
       }
-    } catch {
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // Fall back cleanly to memory store if geo_hunts table hasn't been migrated yet
     }
   }
@@ -355,8 +366,8 @@ export async function listPublicGeoHunts(): Promise<{
 }
 
 export async function getGeoHuntById(id: string): Promise<GeoHuntRecord | null> {
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
       const { data: row, error } = await sb
         .from('geo_hunts')
@@ -364,17 +375,23 @@ export async function getGeoHuntById(id: string): Promise<GeoHuntRecord | null> 
         .eq('id', id)
         .maybeSingle();
 
-      if (!error && row) {
-        const { data: pRows } = await sb
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      } else if (row) {
+        const { data: pRows, error: pErr } = await sb
           .from('hunt_participants')
           .select('hunt_id, wallet_pubkey, has_claimed')
           .eq('hunt_id', id);
+        if (pErr) {
+          handleGeoDropsSupabaseError(pErr, mode);
+        }
         return hydrateRow(
           row as SupabaseGeoHuntRow,
           Array.isArray(pRows) ? (pRows as SupabaseParticipantRow[]) : []
         );
       }
-    } catch {
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // fall through to memory store
     }
   }
@@ -418,8 +435,8 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
 
   memoryHunts.set(record.id, record);
 
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
       const { error } = await sb.from('geo_hunts').insert({
         id: record.id,
@@ -442,8 +459,10 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
         is_public: record.isPublic,
         created_at: record.createdAt,
       });
-      if (!error) {
-        await sb.from('hunt_participants').upsert(
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      } else {
+        const { error: upsertErr } = await sb.from('hunt_participants').upsert(
           {
             hunt_id: record.id,
             wallet_pubkey: record.creatorWallet,
@@ -451,9 +470,13 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
           },
           { onConflict: 'hunt_id,wallet_pubkey' }
         );
+        if (upsertErr) {
+          handleGeoDropsSupabaseError(upsertErr, mode);
+        }
         return { storageMode: 'supabase', hunt: record };
       }
-    } catch {
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // Keep memory record
     }
   }
@@ -479,17 +502,21 @@ export async function joinGeoHunt(
 
   memoryHunts.set(huntId, updated);
 
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
-      await sb.from('hunt_participants').upsert(
+      const { error } = await sb.from('hunt_participants').upsert(
         {
           hunt_id: huntId,
           wallet_pubkey: walletPubkey,
         },
         { onConflict: 'hunt_id,wallet_pubkey', ignoreDuplicates: true }
       );
-    } catch {
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      }
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // memory fallback already updated
     }
   }
@@ -541,10 +568,10 @@ export async function recordGeoHuntClaim(params: {
     arAssetKind: updated.arAsset?.kind || 'chest',
   });
 
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
-      await sb.from('hunt_participants').upsert(
+      const { error: upsertErr } = await sb.from('hunt_participants').upsert(
         {
           hunt_id: params.huntId,
           wallet_pubkey: params.hunterPubkey,
@@ -555,11 +582,19 @@ export async function recordGeoHuntClaim(params: {
         },
         { onConflict: 'hunt_id,wallet_pubkey' }
       );
-      await sb
-        .from('geo_hunts')
-        .update({ claims_remaining: nextRemaining })
-        .eq('id', params.huntId);
-    } catch {
+      if (upsertErr) {
+        handleGeoDropsSupabaseError(upsertErr, mode);
+      } else {
+        const { error: updateErr } = await sb
+          .from('geo_hunts')
+          .update({ claims_remaining: nextRemaining })
+          .eq('id', params.huntId);
+        if (updateErr) {
+          handleGeoDropsSupabaseError(updateErr, mode);
+        }
+      }
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // memory state already updated
     }
   }
@@ -569,8 +604,8 @@ export async function recordGeoHuntClaim(params: {
 
 export async function listGeoHuntClaims(walletPubkey?: string): Promise<GeoHuntClaimRecord[]> {
   const normalizedWallet = walletPubkey?.trim() || null;
-  const sb = getGeoDropsSupabase();
-  if (sb) {
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
     try {
       let query = sb
         .from('hunt_participants')
@@ -582,7 +617,9 @@ export async function listGeoHuntClaims(walletPubkey?: string): Promise<GeoHuntC
         query = query.eq('wallet_pubkey', normalizedWallet);
       }
       const { data: claimRows, error } = await query;
-      if (!error && Array.isArray(claimRows)) {
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      } else if (Array.isArray(claimRows)) {
         const { hunts } = await listPublicGeoHunts();
         const huntMap = new Map(hunts.map((h) => [h.id, h]));
         const mapped: GeoHuntClaimRecord[] = [];
@@ -607,7 +644,8 @@ export async function listGeoHuntClaims(walletPubkey?: string): Promise<GeoHuntC
         }
         return mapped;
       }
-    } catch {
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
       // fall through to memory store
     }
   }

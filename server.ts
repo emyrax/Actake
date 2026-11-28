@@ -31,6 +31,7 @@ import {
   recordPoolSettlement,
   recordVerifiedCheckin,
 } from './src/server/supabaseStore.ts';
+import { getSupabaseModeSummary } from './src/server/supabaseClient.ts';
 import {
   createGeoHunt,
   getGeoDropGlbAsset,
@@ -1201,10 +1202,12 @@ export function createApiApp(): express.Express {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
+    const supabaseMode = getSupabaseModeSummary();
     res.json({
       ok: true,
       oraclePubkey: oracleKeys.publicKeyHex,
       supabaseConnected: isSupabaseActive(),
+      supabaseClientMode: supabaseMode.activeMode,
     });
   });
 
@@ -1360,7 +1363,11 @@ export function createApiApp(): express.Express {
       const poolType =
         typeParam !== undefined && typeParam !== '' ? Number(typeParam) : undefined;
       const pools = await listPools(poolType);
-      res.json({ pools, storageMode: isSupabaseActive() ? 'supabase' : 'memory' });
+      res.json({
+        pools,
+        storageMode: isSupabaseActive() ? 'supabase' : 'memory',
+        supabaseClientMode: getSupabaseModeSummary().activeMode,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load pools.';
       res.status(500).json({ error: msg });
@@ -4609,8 +4616,9 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
+    const mode = getSupabaseModeSummary().activeMode;
     console.log(
-      `Actake server running on http://0.0.0.0:${PORT} (storage: ${isSupabaseActive() ? 'supabase' : 'memory'}, ws: /ws/hunts-presence)`
+      `Actake server running on http://0.0.0.0:${PORT} (storage: ${isSupabaseActive() ? `supabase:${mode}` : 'memory'}, ws: /ws/hunts-presence)`
     );
   });
 }

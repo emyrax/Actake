@@ -495,21 +495,47 @@ export function buildSolanaActionUrl(poolId: string): string {
   return `https://dial.to/?action=${encodeURIComponent(`solana-action:${actionUrl.toString()}`)}`;
 }
 
+const DIRECT_DEVNET_RPC_URL = 'https://api.devnet.solana.com';
+
 async function solanaRpc<T>(method: string, params: unknown[] = []): Promise<T> {
-  const payload = await safeFetchJson<{
-    result?: T;
-    error?: { message?: string };
-  }>('/api/solana/rpc', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ method, params }),
-    retries: 1,
-    fallbackError: 'Devnet RPC returned an unexpected response.',
-  });
-  if (payload.error) {
-    throw new Error(payload.error.message || 'Solana RPC returned an error');
+  try {
+    const payload = await safeFetchJson<{
+      result?: T;
+      error?: { message?: string };
+    }>('/api/solana/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, params }),
+      retries: 1,
+      fallbackError: 'Devnet RPC returned an unexpected response.',
+    });
+    if (payload.error) {
+      throw new Error(payload.error.message || 'Solana RPC returned an error');
+    }
+    return payload.result as T;
+  } catch (proxyErr) {
+    // Fallback directly to Solana Devnet RPC if the serverless proxy is temporarily unavailable.
+    try {
+      const directResp = await fetch(DIRECT_DEVNET_RPC_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      if (!directResp.ok) {
+        throw proxyErr;
+      }
+      const directJson = (await directResp.json()) as {
+        result?: T;
+        error?: { message?: string };
+      };
+      if (directJson.error) {
+        throw new Error(directJson.error.message || 'Solana Devnet RPC returned an error');
+      }
+      return directJson.result as T;
+    } catch {
+      throw proxyErr;
+    }
   }
-  return payload.result as T;
 }
 
 interface ParsedTokenAccountEntry {
