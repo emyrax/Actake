@@ -9,7 +9,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "apk:doctor": "npx solana-mobile@latest doctor",
+    "apk:webshell:init": "npx solana-mobile@latest webshell init --manifest https://actake.vercel.app/manifest.json --dir webshell-android",
+    "apk:webshell:build": "npx solana-mobile@latest webshell build --dir webshell-android",
+    "apk:verify": "apksigner verify --print-certs"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

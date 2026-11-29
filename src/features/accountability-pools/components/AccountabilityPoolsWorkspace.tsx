@@ -30,7 +30,7 @@ interface AccountabilityPoolsWorkspaceProps {
   initialPoolId?: string | null;
   initialCreateVisibility?: StepStakeVisibility | null;
   onClearInitialSelection?: () => void;
-  onPublicPoolCreated?: () => void;
+  onPublicPoolCreated?: (poolId?: string) => void;
 }
 
 type TrackFilter = 'all' | AccountabilityTrackCategory;
@@ -74,7 +74,8 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
     setError(null);
     try {
       const resp = await fetch(
-        `/api/step-stake/pools?viewer=${encodeURIComponent(wallet.publicKey)}`
+        `/api/step-stake/pools?viewer=${encodeURIComponent(wallet.publicKey)}`,
+        { cache: 'no-store' }
       );
       const data = (await resp.json()) as { pools?: StepStakePool[]; error?: string };
       if (!resp.ok || !Array.isArray(data.pools)) {
@@ -159,7 +160,7 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
     preferredPoolIdRef.current = created.id;
     setSelectedPoolId(created.id);
     if (created.visibility === 'community') {
-      onPublicPoolCreated?.();
+      onPublicPoolCreated?.(created.id);
     }
     setToast({
       title:

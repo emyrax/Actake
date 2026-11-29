@@ -18,8 +18,10 @@ import {
   checkSupabaseHealth,
   computePoolSettlementQuote,
   createPoolRecord,
+  findPoolByJoinTx,
   getAllContestantPoolRecords,
   getLiveGlobalActivity,
+  getParticipantWalletsByPoolIds,
   getPoolById,
   getSquadFeedAndLeaderboard,
   getTreasurySummary,
@@ -36,6 +38,7 @@ import {
 import { getSupabaseModeSummary } from './src/server/supabaseClient.ts';
 import {
   createGeoHunt,
+  findGeoHuntByFundingTx,
   getGeoDropGlbAsset,
   getGeoHuntById,
   isStarterGeoHuntId,
@@ -59,6 +62,7 @@ import {
 import {
   computeStepStakeClaimQuote,
   createStepStakePoolRecord,
+  findStepStakePoolByCreateTx,
   getStepStakePoolById,
   isStarterStepStakeId,
   joinStepStakePoolRecord,
@@ -1216,6 +1220,46 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
+  // WEB APP MANIFEST FOR SOLANA MOBILE WEBSHELL & PWA DISCOVERY
+  // ============================================================================
+  const serveWebManifest = (_req: express.Request, res: express.Response) => {
+    const manifestCandidates = [
+      path.resolve(__dirname, 'public', 'manifest.json'),
+      path.resolve(__dirname, 'dist', 'manifest.json'),
+    ];
+    for (const candidate of manifestCandidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.sendFile(candidate);
+        return;
+      }
+    }
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.json({
+      id: '/',
+      name: 'Actake',
+      short_name: 'Actake',
+      scope: '/',
+      start_url: '/',
+      display: 'standalone',
+      theme_color: '#F16A2E',
+      background_color: '#FAF7F3',
+      icons: [
+        { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+    });
+  };
+
+  app.get('/manifest.json', serveWebManifest);
+  app.get('/manifest.webmanifest', serveWebManifest);
+
+  // ============================================================================
   // SOLANA ACTIONS / BLINKS DISCOVERY & ENDPOINTS (@solana/actions spec)
   // ============================================================================
   app.options('/actions.json', (_req, res) => {
@@ -1361,8 +1405,14 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/explore/public', async (_req, res) => {
+  app.get('/api/explore/public', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
+      const walletParam = typeof req.query.wallet === 'string' ? req.query.wallet.trim() : '';
+      const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim().toLowerCase() : 'all';
+      const scope: 'all' | 'created' | 'joined' =
+        rawScope === 'created' || rawScope === 'joined' ? rawScope : 'all';
+
       const [publicHabitPools, publicTrackPools, huntsResult, liveActivity] = await Promise.all([
         listPools(1),
         listStepStakePools({ visibility: 'community' }),
@@ -1370,26 +1420,62 @@ export function createApiApp(): express.Express {
         getLiveGlobalActivity(),
       ]);
 
-      const habitPools = publicHabitPools
-        .filter((p) => p.poolType === 1 && !isStarterPoolId(p.id))
-        .map((p) => ({
-          ...p,
-          isStarter: false,
-        }));
+      const filteredHabitBase = publicHabitPools.filter(
+        (p) => p.poolType === 1 && !isStarterPoolId(p.id)
+      );
+      const habitParticipantWalletsMap = await getParticipantWalletsByPoolIds(filteredHabitBase);
+
+      const matchesWalletScope = (creatorWallet: string, participantWallets: string[]): boolean => {
+        if (!walletParam || scope === 'all') return true;
+        if (scope === 'created') return creatorWallet === walletParam;
+        return creatorWallet === walletParam || participantWallets.includes(walletParam);
+      };
+
+      const habitPools = filteredHabitBase
+        .map((p) => {
+          const participantWallets = habitParticipantWalletsMap.get(p.id) || [p.creatorPubkey];
+          return {
+            ...p,
+            creatorWallet: p.creatorPubkey,
+            participantWallets,
+            participantCount: Math.max(p.participantCount || 1, participantWallets.length),
+            isStarter: false,
+          };
+        })
+        .filter((p) => matchesWalletScope(p.creatorWallet, p.participantWallets));
 
       const trackPools = publicTrackPools
         .filter((p) => p.visibility === 'community' && !isStarterStepStakeId(p.id))
-        .map((p) => ({
-          ...p,
-          isStarter: false,
-        }));
+        .map((p) => {
+          const participantWallets = Array.from(
+            new Set([
+              p.creatorPubkey,
+              ...p.participants.map((part) => part.walletPubkey).filter(Boolean),
+            ])
+          );
+          return {
+            ...p,
+            creatorWallet: p.creatorPubkey,
+            participantWallets,
+            isStarter: false,
+          };
+        })
+        .filter((p) => matchesWalletScope(p.creatorWallet, p.participantWallets));
 
       const hunts = huntsResult.hunts
         .filter((h) => h.isPublic && !isStarterGeoHuntId(h.id))
-        .map((h) => ({
-          ...h,
-          isStarter: false,
-        }));
+        .map((h) => {
+          const participantWallets = Array.from(
+            new Set([h.creatorWallet, ...(h.participants || [])].filter(Boolean))
+          );
+          return {
+            ...h,
+            participants: participantWallets,
+            participantWallets,
+            isStarter: false,
+          };
+        })
+        .filter((h) => matchesWalletScope(h.creatorWallet, h.participantWallets));
 
       const liveFeed = liveActivity.recentCheckins.filter((c) => !isStarterPoolId(c.poolId));
 
@@ -1397,6 +1483,7 @@ export function createApiApp(): express.Express {
         syncedAt: new Date().toISOString(),
         storageMode: isSupabaseActive() || huntsResult.storageMode === 'supabase' ? 'supabase' : 'memory',
         supabaseClientMode: getSupabaseModeSummary().activeMode,
+        walletFilter: walletParam ? { wallet: walletParam, scope } : null,
         counts: {
           habitPools: habitPools.length,
           trackPools: trackPools.length,
@@ -1477,6 +1564,15 @@ export function createApiApp(): express.Express {
       }
 
       const rawJoinSig = String(joinedTxSignature || '').trim();
+      const existingPool = await findPoolByJoinTx(rawJoinSig, cleanCreator);
+      if (existingPool) {
+        res.status(200).json({
+          pool: existingPool,
+          idempotent: true,
+        });
+        return;
+      }
+
       const verifiedTx = await verifySolanaTransactionOnChain({
         signature: rawJoinSig,
         allowedSigners: [cleanCreator],
@@ -3330,9 +3426,18 @@ Return ONLY valid JSON matching the schema.`,
     res.send(asset.buffer);
   });
 
-  app.get('/api/hunts', async (_req, res) => {
+  app.get('/api/hunts', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
-      const result = await listPublicGeoHunts();
+      const walletParam = typeof req.query.wallet === 'string' ? req.query.wallet.trim() : '';
+      const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim().toLowerCase() : 'all';
+      const scope: 'all' | 'created' | 'joined' =
+        rawScope === 'created' || rawScope === 'joined' ? rawScope : 'all';
+
+      const result = await listPublicGeoHunts({
+        wallet: walletParam || null,
+        scope,
+      });
       res.json({
         ...result,
         hunts: result.hunts.filter((h) => !isStarterGeoHuntId(h.id)),
@@ -3432,6 +3537,16 @@ Return ONLY valid JSON matching the schema.`,
       if (!fundingTxSignature) {
         res.status(400).json({
           error: 'Valid on-chain Solana Devnet fundingTxSignature is required to create a public GeoDrop hunt.',
+        });
+        return;
+      }
+
+      const existingHunt = await findGeoHuntByFundingTx(fundingTxSignature);
+      if (existingHunt && existingHunt.creatorWallet === creatorWallet) {
+        res.status(200).json({
+          storageMode: isSupabaseActive() ? 'supabase' : 'memory',
+          hunt: existingHunt,
+          idempotent: true,
         });
         return;
       }
@@ -4257,6 +4372,15 @@ Return ONLY valid JSON matching the schema.`,
       }
       if (!isValidSigStr(createTxSignature)) {
         res.status(400).json({ error: 'Valid on-chain transaction signature is required.' });
+        return;
+      }
+
+      const existingTrackPool = await findStepStakePoolByCreateTx(createTxSignature, creatorPubkey);
+      if (existingTrackPool) {
+        res.status(200).json({
+          pool: existingTrackPool,
+          idempotent: true,
+        });
         return;
       }
 

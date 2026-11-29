@@ -24,6 +24,7 @@ export interface GeoDropsWorkspaceProps {
   escrowWallet: string | null;
   /** Optional hunt ID passed from Explore tab or /hunts?hunt=:id deep link */
   initialHuntId?: string | null;
+  refreshKey?: number;
   onActiveHuntChange?: (huntId: string | null) => void;
   onFundHuntEscrow: (params: {
     token: 'SKR' | 'USDC';
@@ -40,21 +41,23 @@ export interface GeoDropsWorkspaceProps {
   onNotify: (tone: 'success' | 'info' | 'error', title: string, detail?: string) => void;
 }
 
-type HuntFilterKey = 'all' | 'open' | 'brand3d' | 'usdc' | 'skr' | 'joined';
+type HuntFilterKey = 'all' | 'open' | 'created' | 'joined' | 'brand3d' | 'usdc' | 'skr';
 
 const HUNT_FILTERS: ReadonlyArray<{ id: HuntFilterKey; label: string }> = [
   { id: 'all', label: 'All Hunts' },
   { id: 'open', label: 'Open Drops' },
+  { id: 'created', label: 'Created' },
+  { id: 'joined', label: 'Joined' },
   { id: 'brand3d', label: '3D Brand' },
   { id: 'usdc', label: 'USDC' },
   { id: 'skr', label: 'SKR' },
-  { id: 'joined', label: 'Joined' },
 ];
 
 const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   walletPubkey,
   escrowWallet,
   initialHuntId = null,
+  refreshKey = 0,
   onActiveHuntChange,
   onFundHuntEscrow,
   onSignClaimTx,
@@ -66,6 +69,7 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeHuntId, setActiveHuntId] = useState<string | null>(initialHuntId);
+  const [pinnedHuntId, setPinnedHuntId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [joiningHuntId, setJoiningHuntId] = useState<string | null>(null);
 
@@ -85,31 +89,57 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
     [onActiveHuntChange]
   );
 
-  const fetchHunts = useCallback(async () => {
-    setLoading(true);
+  const fetchHunts = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const resp = await fetch('/api/hunts');
+      const resp = await fetch('/api/hunts', { cache: 'no-store' });
       const data = (await resp.json()) as { hunts?: GeoHuntRecord[]; error?: string };
       if (!resp.ok || !Array.isArray(data.hunts)) {
         throw new Error(data.error || 'Unable to load public GeoDrops hunts.');
       }
       setHunts(data.hunts);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach GeoDrops directory.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Unable to reach GeoDrops directory.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void fetchHunts();
+    void fetchHunts(false);
+  }, [fetchHunts, refreshKey]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchHunts(true);
+      }
+    };
+    window.addEventListener('focus', handleVisibility);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchHunts(true);
+      }
+    }, 15_000);
+    return () => {
+      window.removeEventListener('focus', handleVisibility);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(intervalId);
+    };
   }, [fetchHunts]);
 
   useEffect(() => {
+    setActiveHuntId(initialHuntId || null);
     if (initialHuntId) {
-      setActiveHuntId(initialHuntId);
-      void fetchHunts();
+      void fetchHunts(false);
     }
   }, [initialHuntId, fetchHunts]);
 
@@ -117,27 +147,52 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
     ? hunts.find((h) => h.id === activeHuntId) || null
     : null;
 
+  const isHuntJoinedByWallet = useCallback(
+    (hunt: GeoHuntRecord, wallet: string): boolean => {
+      const clean = wallet.trim();
+      if (!clean) return false;
+      const wallets = hunt.participantWallets || hunt.participants || [];
+      return hunt.creatorWallet === clean || wallets.includes(clean);
+    },
+    []
+  );
+
   const filteredHunts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return hunts.filter((hunt) => {
+    const cleanWallet = walletPubkey.trim();
+    const matched = hunts.filter((hunt) => {
       if (activeFilter === 'open' && hunt.claimsRemaining <= 0) return false;
+      if (activeFilter === 'created' && (!cleanWallet || hunt.creatorWallet !== cleanWallet)) {
+        return false;
+      }
+      if (activeFilter === 'joined' && !isHuntJoinedByWallet(hunt, cleanWallet)) return false;
       if (activeFilter === 'brand3d' && (!hunt.arAsset || hunt.arAsset.kind === 'chest')) {
         return false;
       }
       if (activeFilter === 'usdc' && hunt.tokenSymbol !== 'USDC') return false;
       if (activeFilter === 'skr' && hunt.tokenSymbol !== 'SKR') return false;
-      if (activeFilter === 'joined' && !hunt.participants.includes(walletPubkey)) return false;
 
       if (!q) return true;
+      const participantList = hunt.participantWallets || hunt.participants || [];
       return (
         hunt.title.toLowerCase().includes(q) ||
         hunt.landmarkName.toLowerCase().includes(q) ||
         hunt.loreHint.toLowerCase().includes(q) ||
         hunt.tokenSymbol.toLowerCase().includes(q) ||
+        hunt.id.toLowerCase().includes(q) ||
+        hunt.creatorWallet.toLowerCase().includes(q) ||
+        participantList.some((w) => w.toLowerCase().includes(q)) ||
         (hunt.arAsset?.brandName?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [hunts, searchQuery, activeFilter, walletPubkey]);
+
+    if (!pinnedHuntId) return matched;
+    return [...matched].sort((a, b) => {
+      if (a.id === pinnedHuntId && b.id !== pinnedHuntId) return -1;
+      if (b.id === pinnedHuntId && a.id !== pinnedHuntId) return 1;
+      return 0;
+    });
+  }, [hunts, searchQuery, activeFilter, walletPubkey, isHuntJoinedByWallet, pinnedHuntId]);
 
   const handleEnableDirectoryDistance = () => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -192,15 +247,31 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   };
 
   const handleHuntCreated = (newHunt: GeoHuntRecord) => {
-    setHunts((prev) => [newHunt, ...prev.filter((h) => h.id !== newHunt.id)]);
+    const normalized: GeoHuntRecord = {
+      ...newHunt,
+      participants: Array.from(
+        new Set([newHunt.creatorWallet, ...(newHunt.participants || [])].filter(Boolean))
+      ),
+      participantWallets: Array.from(
+        new Set([newHunt.creatorWallet, ...(newHunt.participantWallets || newHunt.participants || [])].filter(Boolean))
+      ),
+    };
+    setHunts((prev) => [normalized, ...prev.filter((h) => h.id !== normalized.id)]);
     setCreateOpen(false);
-    setSyncedActiveHuntId(newHunt.id);
-    onHuntCreated?.(newHunt);
+    setSearchQuery('');
+    setActiveFilter('all');
+    setPinnedHuntId(normalized.id);
+    // Stay on Hunts directory with the newly published hunt pinned at the top
+    setSyncedActiveHuntId(null);
+    onHuntCreated?.(normalized);
     onNotify(
       'success',
       'GeoDrop Hunt Published!',
-      `${newHunt.title} (${newHunt.totalChests} chests × ${newHunt.rewardPerChest} ${newHunt.tokenSymbol}) is now live on Explore.`
+      `${normalized.title} (${normalized.totalChests} chests × ${normalized.rewardPerChest} ${normalized.tokenSymbol}) is pinned at the top of Hunts & Explore.`
     );
+    window.setTimeout(() => {
+      void fetchHunts(true);
+    }, 350);
   };
 
   const handleHuntUpdated = (updated: GeoHuntRecord) => {
@@ -277,7 +348,7 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search hunts, landmarks, brands, or clues..."
+              placeholder="Search hunts, landmarks, brands, or creator wallet..."
               aria-label="Search GeoDrops hunts"
               className="w-full min-h-[44px] pl-11 pr-10 rounded-full bg-white border border-[#EFE2D9] text-sm text-[#111114] placeholder:text-[#9A938E] shadow-[0_4px_14px_rgba(24,20,18,0.04)] focus:outline-none focus:border-[#F16A2E]"
             />
@@ -377,9 +448,10 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
               loading={loading}
               error={error}
               walletPubkey={walletPubkey}
+              pinnedHuntId={pinnedHuntId}
               userCoords={directoryCoords}
               joiningHuntId={joiningHuntId}
-              onRetry={() => void fetchHunts()}
+              onRetry={() => void fetchHunts(false)}
               onJoinHunt={(hunt) => void handleJoinHunt(hunt)}
               onOpenCreate={() => setCreateOpen(true)}
             />

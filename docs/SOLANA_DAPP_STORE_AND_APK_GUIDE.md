@@ -1,108 +1,118 @@
-# Actake Native Android APK Build & Solana dApp Store Publishing Guide
+# Actake APK Build, Signing & Solana dApp Store Publishing Guide
 
-This guide covers building a signed `arm64-v8a` release APK from the standalone native Kotlin + Jetpack Compose project in `android-app/` and submitting it to the **Solana dApp Store (`publish.solanamobile.com`)** for Dev3Pack hackathon compliance.
+Actake supports **both** official Solana dApp Store APK packaging paths targeting `https://actake.vercel.app` (with **Solana Devnet primary** and **Mainnet-Beta ready**), without requiring any changes to the deployed escrow smart contract (`8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1`):
 
----
-
-## 1. Why `android-app/` Passes Dev3Pack Mobile Rules
-
-- **Ground-up Native Android:** Built with Kotlin, Jetpack Compose Material 3, Android `AlarmManager`, native `MediaPlayer` + haptic wake alarms, **CameraX** live capture, **FusedLocationProvider** GPS, hardware magnetometer compass, and native **osmdroid** maps — **zero WebViews and zero PWA wrappers**.
-- **Solana Mobile Stack (MWA 2.0):** Integrates `com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7` pinned to `Blockchain.Solana.Devnet`, working directly with Solana Seeker Seed Vault, Solflare Mobile, Phantom, and Backpack.
-- **Shared Backend & Contract:** Connects over HTTPS to `https://actake.vercel.app/api/*` and your already-deployed Solana Devnet escrow program with no private keys embedded in the APK.
+1. **Path A — Web App WebView Shell (`solana-mobile webshell`)**: Wraps `https://actake.vercel.app` in an Android WebView shell using `/manifest.json` and `@solana-mobile/wallet-standard-mobile` `v0.7.1` (exceeds the `v0.5.1+` requirement to bypass browser Local Network Access restrictions without TWA/Digital Asset Links).
+2. **Path B — Native Android App (`android-app/`)**: Standalone Kotlin + Jetpack Compose app with native CameraX, AlarmManager, GPS/osmdroid, and MWA 2.0 (`com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7`).
 
 ---
 
-## 2. Generate Your Release Signing Keystore (One-Time)
+## 1. Create a Dedicated Solana dApp Store Signing Key (One-Time)
 
-> Never commit `.jks` files or `keystore.properties` to Git (both are already listed in `android-app/.gitignore`).
+> **CRITICAL:** If Actake is also published on Google Play, you **must** generate and use a **separate signing key** for the Solana dApp Store. Never reuse a Google Play signing key.
+> Never commit `.keystore`, `.jks`, or `keystore.properties` files to Git (all are git-ignored).
 
 ```bash
-keytool -genkeypair -v \
-  -keystore android-app/actake-release.jks \
-  -alias actake \
+keytool -genkey -v -keystore actake-dapp-store.keystore \
+  -alias actake-dapp-store \
   -keyalg RSA \
   -keysize 2048 \
   -validity 10000
 ```
 
-Save the keystore file and passwords in a secure password manager — Solana dApp Store requires every future app update to be signed with the exact same key.
+Store `actake-dapp-store.keystore`, the keystore password, and key password securely — every future dApp Store update must be signed with the exact same key.
 
 ---
 
-## 3. Build the Signed Release APK
+## 2. Path A — Build & Sign a Web App APK (`solana-mobile webshell`)
 
-### Option A — Local Build (Android Studio / Gradle 8.10.2 + JDK 17)
+### Prerequisites Verified in This Repo
+- **Live Manifest:** `https://actake.vercel.app/manifest.json` (also aliased at `/manifest.webmanifest`) serves valid `application/manifest+json` with `name`, `short_name`, `scope`, `start_url`, `display: "standalone"`, and 192×192, 512×512, and maskable PNG icons.
+- **MWA WebView Shell Ready:** `@solana-mobile/wallet-standard-mobile` is on `^0.7.1` (`>= 0.5.1`), `appIdentity.icon` uses `/pwa-192x192.png`, both `solana:devnet` (primary) and `solana:mainnet` are registered, and Android WebView shells are recognized natively.
+- **Local Toolchain Check (JDK 17+ & Android SDK):**
+  ```bash
+  npm run apk:doctor
+  ```
 
-1. Copy `android-app/keystore.properties.example` to `android-app/keystore.properties`.
-2. Fill in `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`, your `ACTAKE_ESCROW_PROGRAM_ID`, and `ACTAKE_ESCROW_WALLET`.
-3. Open `android-app/` in Android Studio (or run from terminal with Gradle 8.10.2 + Android SDK 35 installed):
-
+### Initialize & Build the Signed Webshell APK
 ```bash
-cd android-app
-gradle assembleRelease
+# 1. Seed the Android WebView shell project from the live manifest
+npm run apk:webshell:init
+
+# 2. Export keystore passwords (or pass them interactively)
+export SOLANA_MOBILE_KEYSTORE_PASSWORD="your_keystore_password"
+export SOLANA_MOBILE_KEY_PASSWORD="your_key_password"
+
+# 3. Build the signed release APK
+npm run apk:webshell:build
 ```
 
-Your signed release APK (with `arm64-v8a` support enabled) will be generated at:
-`android-app/app/build/outputs/apk/release/app-release.apk`
-
-For quick device testing without a release keystore:
+### Verify the Signed Webshell APK
 ```bash
-cd android-app
-gradle assembleDebug
+apksigner verify --print-certs webshell-android/app/build/outputs/apk/release/app-release.apk
 ```
 
-### Option B — Automatic GitHub Actions APK Build (No Local Android Studio Needed)
+---
 
-1. Push your repo to GitHub.
-2. Encode your keystore to Base64 locally:
+## 3. Path B — Build & Sign the Native Android APK (`android-app/`)
+
+### Local Build (JDK 17 + Gradle 8.10.2 + Android SDK 35)
+1. Place your dedicated dApp Store keystore at `android-app/keystores/actake-dapp-store.keystore` (git-ignored).
+2. Copy `android-app/keystore.properties.example` to `android-app/keystore.properties` and fill in:
+   - `SOLANA_MOBILE_KEYSTORE_PATH=keystores/actake-dapp-store.keystore`
+   - `SOLANA_MOBILE_KEYSTORE_PASSWORD=...`
+   - `SOLANA_MOBILE_KEY_ALIAS=actake-dapp-store`
+   - `SOLANA_MOBILE_KEY_PASSWORD=...`
+   - `ACTAKE_SOLANA_CLUSTER=devnet` (switch to `mainnet-beta` when ready for Mainnet)
+   - `ACTAKE_VERSION_CODE` & `ACTAKE_VERSION_NAME` (increment `versionCode` by `+1` for every update)
+3. Build the signed release APK using the dedicated `dappStore` signing config:
    ```bash
-   base64 -w 0 android-app/actake-release.jks
+   cd android-app
+   gradle assembleRelease
    ```
-3. In **GitHub → Settings → Secrets and variables → Actions**, add Secrets:
-   - `ANDROID_KEYSTORE_BASE64`
-   - `ANDROID_KEYSTORE_PASSWORD`
-   - `ANDROID_KEY_ALIAS` (`actake`)
-   - `ANDROID_KEY_PASSWORD`
-   And Variables (optional):
-   - `ACTAKE_API_BASE_URL` (`https://actake.vercel.app`)
-   - `ACTAKE_ESCROW_PROGRAM_ID` (your deployed Devnet Program ID)
-   - `ACTAKE_ESCROW_WALLET` (your public Devnet escrow address)
-4. Open the **Actions** tab → **Build Actake Android APK** → **Run workflow**, then download the signed `actake-android-release-apk` artifact.
+   Your signed APK (with `arm64-v8a` ABI and APK v1/v2/v3 signatures) is output to:
+   `android-app/app/build/outputs/apk/release/app-release.apk`
+4. Verify the signed APK before uploading:
+   ```bash
+   apksigner verify --print-certs android-app/app/build/outputs/apk/release/app-release.apk
+   ```
 
 ---
 
-## 4. Publish to the Solana dApp Store (`publish.solanamobile.com`)
+## 4. Automated GitHub Actions Build & Verification
 
-The Solana dApp Store uses the **Publisher Portal** workflow (replacing legacy `dapp-store init` / `config.yaml` commands):
+You can build and certificate-verify **Native Android**, **Webshell**, or **Both** directly in GitHub Actions without installing Android Studio locally:
 
-1. **Create Publisher Account & Complete Verification**
-   - Sign in at [https://publish.solanamobile.com](https://publish.solanamobile.com) and connect your publisher Solana wallet.
-   - Complete Publisher KYC/KYB verification.
-2. **Create App Listing & Mint Your App NFT in the Portal**
+1. Encode your dApp Store keystore to Base64 locally:
+   ```bash
+   base64 -w 0 actake-dapp-store.keystore
+   ```
+2. In **GitHub → Settings → Secrets and variables → Actions**, add Secrets:
+   - `SOLANA_MOBILE_KEYSTORE_BASE64`
+   - `SOLANA_MOBILE_KEYSTORE_PASSWORD`
+   - `SOLANA_MOBILE_KEY_ALIAS` (e.g. `actake-dapp-store`)
+   - `SOLANA_MOBILE_KEY_PASSWORD`
+   And optional Repository Variables:
+   - `ACTAKE_API_BASE_URL` (default `https://actake.vercel.app`)
+   - `ACTAKE_SOLANA_CLUSTER` (`devnet` default, or `mainnet-beta`)
+   - `ACTAKE_ESCROW_PROGRAM_ID` (default `8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1`)
+   - `ACTAKE_ESCROW_WALLET`
+3. Open **Actions → Build Actake Solana dApp Store APKs → Run workflow**, choose `both`, `native`, or `webshell`, set the cluster and version numbers, and download the verified release APK artifacts (`apksigner verify --print-certs` runs automatically in CI).
+
+---
+
+## 5. Publish to the Solana dApp Store (`publish.solanamobile.com`)
+
+1. Sign in at [https://publish.solanamobile.com](https://publish.solanamobile.com), connect your publisher wallet, and complete KYC/KYB verification.
+2. Create the App Listing and mint your App NFT:
    - Package name: `app.actake.mobile`
    - App name: `Actake`
-   - Short description: `Stake USDC or fee-free SKR on daily habits verified via live AI camera and hunt real-world AR GeoDrops on Solana.`
-   - Upload your 512×512 app icon (`public/pwa-512x512.png`), 1200×600 feature banner, and 4+ portrait Android screenshots (Vault, New Stake sheet, CameraX live proof, GeoDrops map & AR claim).
-   - Mint the App NFT directly in the portal dashboard.
-3. **Upload Signed Release APK (Portal UI or Modern CLI)**
-   - **Portal UI:** Upload `app-release.apk` directly under **Releases → New Release** and submit for review.
-   - **Or via `@solana-mobile/dapp-store-cli` (CI/CD):**
-     1. Generate an API key at `https://publish.solanamobile.com/dashboard/settings/api-keys`.
-     2. Run:
-        ```bash
-        npm install -g @solana-mobile/dapp-store-cli
-        export DAPP_STORE_API_KEY="your-portal-api-key"
+   - Upload the 512×512 icon (`public/pwa-512x512.png`), 1200×600 feature graphic, and 4+ Android screenshots.
+3. Upload your `apksigner`-verified signed release APK in **Releases → New Release** (or via `@solana-mobile/dapp-store-cli`).
 
-        dapp-store \
-          --apk-file ./android-app/app/build/outputs/apk/release/app-release.apk \
-          --keypair ~/.config/solana/id.json \
-          --whats-new "Initial Actake Solana Mobile release with MWA 2.0, CameraX live proof, loud wake alarms, and GeoDrops AR."
-        ```
-
-### Pre-Submission Checklist for Solana dApp Store Review
-
-- [ ] Built with `assembleRelease` and signed with your production release keystore (debug APKs are rejected).
-- [ ] `arm64-v8a` ABI included (configured in `android-app/app/build.gradle.kts`).
-- [ ] `versionCode` incremented by `+1` and `versionName` updated for every subsequent submission.
-- [ ] Tested on Android / Solana Seeker with Solflare or Seed Vault installed on Solana Devnet.
-- [ ] Privacy policy URL & support contact filled in on `publish.solanamobile.com`.
+### Pre-Submission Checklist
+- [ ] Signed with a dedicated Solana dApp Store keystore (separate from Google Play).
+- [ ] Passed `apksigner verify --print-certs app-release.apk` with zero warnings/errors.
+- [ ] `https://actake.vercel.app/manifest.json` returns HTTP 200 JSON (for Webshell path).
+- [ ] `arm64-v8a` ABI included and `versionCode` incremented by `+1` for every release.
+- [ ] Tested on Solana Seeker / Android with Seed Vault, Solflare, or Phantom.

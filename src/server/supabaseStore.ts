@@ -1711,5 +1711,120 @@ export async function listPoolsForMember(memberPubkey: string): Promise<StoredPo
     .filter((p): p is StoredPool => Boolean(p));
 }
 
+export async function findPoolByJoinTx(
+  joinedTxSignature: string,
+  creatorPubkey?: string
+): Promise<StoredPool | null> {
+  const cleanSig = joinedTxSignature.trim();
+  const cleanCreator = (creatorPubkey || '').trim();
+  if (!cleanSig) return null;
+
+  for (const [poolId, participants] of memoryParticipants.entries()) {
+    const matched = participants.some(
+      (p) =>
+        p.joinedTxSignature === cleanSig &&
+        (!cleanCreator || p.userPubkey === cleanCreator)
+    );
+    if (matched) {
+      const pool = memoryPools.get(poolId);
+      if (pool && (!cleanCreator || pool.creatorPubkey === cleanCreator)) {
+        return pool;
+      }
+    }
+  }
+
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      let query = sb
+        .from('participants')
+        .select('pool_id, user_pubkey')
+        .eq('joined_tx_signature', cleanSig)
+        .limit(1);
+      if (cleanCreator) {
+        query = query.eq('user_pubkey', cleanCreator);
+      }
+      const { data, error } = await query;
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const pid = String((data[0] as Record<string, unknown>).pool_id ?? '');
+        if (pid) {
+          const pool = await getPoolById(pid);
+          if (pool && (!cleanCreator || pool.creatorPubkey === cleanCreator)) {
+            return pool;
+          }
+        }
+      } else if (error) {
+        handleSupabaseQueryError('findPoolByJoinTx', error);
+      }
+    } catch (err) {
+      handleSupabaseQueryError(
+        'findPoolByJoinTx',
+        err instanceof Error ? { message: err.message } : { message: String(err) }
+      );
+    }
+  }
+
+  return null;
+}
+
+export async function getParticipantWalletsByPoolIds(
+  pools: StoredPool[]
+): Promise<Map<string, string[]>> {
+  const walletSets = new Map<string, Set<string>>();
+  const poolIds: string[] = [];
+
+  for (const pool of pools) {
+    poolIds.push(pool.id);
+    const set = new Set<string>();
+    if (pool.creatorPubkey?.trim()) {
+      set.add(pool.creatorPubkey.trim());
+    }
+    const memList = memoryParticipants.get(pool.id) || [];
+    for (const part of memList) {
+      if (part.userPubkey?.trim()) {
+        set.add(part.userPubkey.trim());
+      }
+    }
+    walletSets.set(pool.id, set);
+  }
+
+  if (poolIds.length > 0) {
+    const sb = getSupabase();
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('participants')
+          .select('pool_id, user_pubkey')
+          .in('pool_id', poolIds)
+          .limit(500);
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            const rec = row as Record<string, unknown>;
+            const pid = String(rec.pool_id ?? '');
+            const pubkey = String(rec.user_pubkey ?? '').trim();
+            if (pid && pubkey) {
+              const set = walletSets.get(pid);
+              if (set) set.add(pubkey);
+            }
+          }
+        } else if (error) {
+          handleSupabaseQueryError('getParticipantWalletsByPoolIds', error);
+        }
+      } catch (err) {
+        handleSupabaseQueryError(
+          'getParticipantWalletsByPoolIds',
+          err instanceof Error ? { message: err.message } : { message: String(err) }
+        );
+      }
+    }
+  }
+
+  const result = new Map<string, string[]>();
+  for (const [poolId, set] of walletSets.entries()) {
+    result.set(poolId, Array.from(set));
+  }
+  return result;
+}
+
 
 

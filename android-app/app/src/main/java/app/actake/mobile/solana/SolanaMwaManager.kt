@@ -2,6 +2,7 @@ package app.actake.mobile.solana
 
 import android.net.Uri
 import android.util.Base64
+import app.actake.mobile.BuildConfig
 import app.actake.mobile.data.WalletSession
 import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 import com.solana.mobilewalletadapter.clientlib.Blockchain
@@ -10,14 +11,20 @@ import com.solana.mobilewalletadapter.clientlib.MobileWalletAdapter
 import com.solana.mobilewalletadapter.clientlib.TransactionResult
 
 /**
- * Native Solana Mobile Wallet Adapter (MWA 2.0) controller pinned to Solana Devnet.
+ * Native Solana Mobile Wallet Adapter (MWA 2.0) controller (Devnet primary, Mainnet-Beta ready).
  * Works natively with Solana Seeker Seed Vault, Solflare Mobile, Phantom, and Backpack.
  */
 class SolanaMwaManager(
-    identityUri: String = "https://actake.vercel.app",
+    identityUri: String = BuildConfig.API_BASE_URL,
     iconPath: String = "/pwa-192x192.png",
-    identityName: String = "Actake"
+    identityName: String = "Actake",
+    private val targetCluster: String = BuildConfig.SOLANA_CLUSTER
 ) {
+    private val normalizedCluster: String = when (targetCluster.trim().lowercase()) {
+        "mainnet", "mainnet-beta" -> "mainnet-beta"
+        else -> "devnet"
+    }
+
     private val adapter = MobileWalletAdapter(
         connectionIdentity = ConnectionIdentity(
             identityUri = Uri.parse(identityUri),
@@ -25,7 +32,11 @@ class SolanaMwaManager(
             identityName = identityName
         )
     ).apply {
-        blockchain = Blockchain.Solana.Devnet
+        blockchain = if (normalizedCluster == "mainnet-beta") {
+            Blockchain.Solana.Mainnet
+        } else {
+            Blockchain.Solana.Devnet
+        }
     }
 
     suspend fun connect(
@@ -47,7 +58,7 @@ class SolanaMwaManager(
                         publicKey = pubkeyBase58,
                         walletLabel = label,
                         authToken = auth.authToken,
-                        cluster = "devnet"
+                        cluster = normalizedCluster
                     )
                 )
             }

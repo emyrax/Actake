@@ -7,7 +7,7 @@ import {
   WalletConnectionKind,
   WalletSession,
 } from '../types/actake';
-import { ensureMwaRegistered } from './registerMwa';
+import { ensureMwaRegistered, getPrimarySolanaChain, isSolanaWebViewShell } from './registerMwa';
 import {
   broadcastSignedTransactionToDevnet,
   buildDevnetExplorerTxUrl,
@@ -46,7 +46,7 @@ interface SolanaSignAndSendFeature {
 let activeStandardWallet: StandardWallet | null = null;
 let activeStandardAccount: StandardWalletAccount | null = null;
 
-const TARGET_SOLANA_CHAIN = 'solana:devnet' as const;
+const TARGET_SOLANA_CHAIN = getPrimarySolanaChain();
 
 export function detectPlatformCompatibility(): PlatformCompatibility {
   if (typeof navigator === 'undefined') {
@@ -61,6 +61,7 @@ export function detectPlatformCompatibility(): PlatformCompatibility {
   const ua = navigator.userAgent;
   const isAndroid = /Android/i.test(ua);
   const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isWebViewShell = isSolanaWebViewShell();
   const isFirefox = /Firefox|FxiOS/i.test(ua);
   const isEdge = /EdgA|Edg\//i.test(ua);
   const isOpera = /OPR|Opera/i.test(ua);
@@ -78,10 +79,15 @@ export function detectPlatformCompatibility(): PlatformCompatibility {
           ? 'edge'
           : 'other';
 
-  const mwaSupported = isAndroid && isChrome;
+  // Solana Mobile WebView shell (`solana-mobile webshell`) handles MWA intents natively
+  // and bypasses browser Local Network Access restrictions via wallet-standard-mobile >= 0.5.1.
+  const mwaSupported = isAndroid && (isWebViewShell || isChrome);
 
   let summary = '';
-  if (mwaSupported) {
+  if (isAndroid && isWebViewShell) {
+    summary =
+      'Solana Mobile WebView Shell detected — Mobile Wallet Adapter handles Seed Vault, Solflare, and Phantom intents natively.';
+  } else if (mwaSupported) {
     summary =
       'Android Chrome detected — Sign in & fund via Pollar (Email, Passkey, Ramp) or connect locally with Mobile Wallet Adapter.';
   } else if (isAndroid) {
@@ -143,24 +149,24 @@ export function discoverAvailableWallets(): DiscoveredWalletOption[] {
         icon: wallet.icon,
         kind: isMwa ? 'mwa' : 'wallet-standard',
         description: isMwa
-          ? 'Local Android Intent connection to Seed Vault, Solflare, or Phantom.'
+          ? 'Native Android Intent connection to Seed Vault, Solflare, or Phantom.'
           : 'Browser Wallet Standard extension with native Solana signing.',
-        available: isMwa ? platform.mwaSupported : true,
+        available: isMwa ? platform.mwaSupported || platform.os === 'android' : true,
       });
     }
   } catch (err) {
     console.warn('Wallet Standard discovery note:', err);
   }
 
-  // Always show MWA row explicitly if not yet enumerated (so Android Chrome or cross-platform users see MWA parity status)
+  // Always show MWA row explicitly if not yet enumerated (so Android Chrome/Webshell or cross-platform users see MWA parity status)
   if (!options.some((o) => o.kind === 'mwa')) {
     options.push({
       id: 'mwa:default',
-      name: 'Mobile Wallet Adapter (Android Chrome)',
+      name: 'Mobile Wallet Adapter (Android / Seeker)',
       kind: 'mwa',
       description: platform.mwaSupported
         ? 'Connect locally to Seeker Seed Vault, Solflare, or Phantom via Android Intents.'
-        : 'Available on Android Chrome. Use Wallet Standard or Cross-Platform Vault here.',
+        : 'Available in Solana Mobile WebView Shell & Android Chrome. Use Wallet Standard or Cross-Platform Vault here.',
       available: platform.mwaSupported,
     });
   }

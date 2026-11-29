@@ -82,7 +82,9 @@ export const CreateHuntModal: React.FC<CreateHuntModalProps> = ({
 
   // Step 3: On-Chain Escrow Execution
   const [submitting, setSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState<string>('Funding Escrow...');
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [fundedEscrow, setFundedEscrow] = useState<FundHuntEscrowResult | null>(null);
 
   const totalPoolAmount = useMemo(() => {
     const n = Number(totalPoolInput);
@@ -211,59 +213,87 @@ export const CreateHuntModal: React.FC<CreateHuntModalProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const escrowResult = await onFundHuntEscrow({
-        token: tokenSymbol,
-        totalPoolAmount,
-        title: title.trim(),
-        landmarkName: landmarkName.trim(),
-      });
+      let escrowResult = fundedEscrow;
+      if (!escrowResult) {
+        setSubmitStatus('Signing Escrow Transfer...');
+        escrowResult = await onFundHuntEscrow({
+          token: tokenSymbol,
+          totalPoolAmount,
+          title: title.trim(),
+          landmarkName: landmarkName.trim(),
+        });
+        setFundedEscrow(escrowResult);
+      }
 
       let createdHunt: GeoHuntRecord | null = null;
       let lastError = 'Failed to publish GeoDrop hunt metadata.';
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const resp = await fetch('/api/hunts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: title.trim(),
-            landmarkName: landmarkName.trim(),
-            loreHint: loreHint.trim(),
-            creatorWallet: walletPubkey,
-            huntEscrowPubkey: escrowResult.escrowWallet,
-            fundingTxSignature: escrowResult.signature,
-            paidVia: escrowResult.paidVia,
-            tokenSymbol,
-            totalPoolAmount,
-            totalChests,
-            targetLat: targetPin.lat,
-            targetLng: targetPin.lng,
-            radiusMeters,
-            geofencePolygon: polygonPoints.length >= 3 ? polygonPoints : null,
-            arAsset,
-            isPublic: true,
-          }),
-        });
+      const maxAttempts = 8;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        setSubmitStatus(
+          attempt === 0
+            ? 'Confirming on Solana Devnet...'
+            : `Confirming on Devnet (${attempt + 1}/${maxAttempts})...`
+        );
+        try {
+          const resp = await fetch('/api/hunts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: title.trim(),
+              landmarkName: landmarkName.trim(),
+              loreHint: loreHint.trim(),
+              creatorWallet: walletPubkey,
+              huntEscrowPubkey: escrowResult.escrowWallet,
+              fundingTxSignature: escrowResult.signature,
+              paidVia: escrowResult.paidVia,
+              tokenSymbol,
+              totalPoolAmount,
+              totalChests,
+              targetLat: targetPin.lat,
+              targetLng: targetPin.lng,
+              radiusMeters,
+              geofencePolygon: polygonPoints.length >= 3 ? polygonPoints : null,
+              arAsset,
+              isPublic: true,
+            }),
+          });
 
-        const data = (await resp.json().catch(() => ({}))) as {
-          hunt?: GeoHuntRecord;
-          error?: string;
-        };
-        if (resp.ok && data.hunt) {
-          createdHunt = data.hunt;
+          const data = (await resp.json().catch(() => ({}))) as {
+            hunt?: GeoHuntRecord;
+            error?: string;
+          };
+          if (resp.ok && data.hunt) {
+            createdHunt = data.hunt;
+            break;
+          }
+          lastError = data.error || lastError;
+          if (
+            attempt < maxAttempts - 1 &&
+            (/not found on Solana Devnet|indexing|not confirmed|timeout|503|502|504/i.test(lastError) ||
+              resp.status >= 500)
+          ) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
+            continue;
+          }
+          break;
+        } catch (networkErr) {
+          lastError =
+            networkErr instanceof Error ? networkErr.message : 'Network error publishing hunt.';
+          if (attempt < maxAttempts - 1) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
+            continue;
+          }
           break;
         }
-        lastError = data.error || lastError;
-        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
-          await new Promise((r) => window.setTimeout(r, 1200));
-          continue;
-        }
-        break;
       }
 
       if (!createdHunt) {
         throw new Error(lastError);
       }
 
+      setFundedEscrow(null);
       onCreated(createdHunt);
     } catch (err) {
       setSubmitError(
@@ -740,12 +770,17 @@ export const CreateHuntModal: React.FC<CreateHuntModalProps> = ({
               {submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Funding Escrow...</span>
+                  <span>{submitStatus}</span>
+                </>
+              ) : fundedEscrow ? (
+                <>
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Finish Publishing Hunt</span>
                 </>
               ) : (
                 <>
                   <ShieldCheck className="w-4 h-4" />
-                  <span>Fund & Publish Hunt</span>
+                  <span>Fund &amp; Publish Hunt</span>
                 </>
               )}
             </button>

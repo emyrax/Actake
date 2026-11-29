@@ -66,7 +66,7 @@ interface MissionsViewProps {
   onClearPreset?: () => void;
   onClearInitialVisibility?: () => void;
   onClearTrackPoolNavigation?: () => void;
-  onPublicPoolCreated?: () => void;
+  onPublicPoolCreated?: (poolId?: string) => void;
   onAddCustomCategory: (cat: HabitCategory) => void;
   onOpenPollarFund: () => void;
   onSignInPollar: () => void;

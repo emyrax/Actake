@@ -15,26 +15,61 @@ val localProps = Properties().apply {
 }
 
 fun readConfig(name: String, defaultValue: String = ""): String {
-    return (System.getenv(name) ?: localProps.getProperty(name) ?: defaultValue).trim()
+    return (System.getenv(name)
+        ?: providers.gradleProperty(name).orNull
+        ?: localProps.getProperty(name)
+        ?: defaultValue).trim()
 }
 
-val releaseStoreFile = readConfig("ANDROID_KEYSTORE_FILE")
-val releaseStorePassword = readConfig("ANDROID_KEYSTORE_PASSWORD")
-val releaseKeyAlias = readConfig("ANDROID_KEY_ALIAS")
-val releaseKeyPassword = readConfig("ANDROID_KEY_PASSWORD")
-val hasReleaseSigning =
-    releaseStoreFile.isNotEmpty() &&
-        releaseStorePassword.isNotEmpty() &&
-        releaseKeyAlias.isNotEmpty() &&
-        releaseKeyPassword.isNotEmpty() &&
-        rootProject.file(releaseStoreFile).exists()
+fun readConfigAny(names: List<String>, defaultValue: String = ""): String {
+    for (name in names) {
+        val value = readConfig(name, "")
+        if (value.isNotEmpty()) return value
+    }
+    return defaultValue
+}
+
+// Dedicated Solana dApp Store signing key (MUST be separate from any Google Play signing key)
+val dappStoreKeystorePath = readConfigAny(
+    listOf("SOLANA_MOBILE_KEYSTORE_PATH", "DAPP_STORE_KEYSTORE_FILE", "ANDROID_KEYSTORE_FILE")
+)
+val dappStoreKeystorePassword = readConfigAny(
+    listOf("SOLANA_MOBILE_KEYSTORE_PASSWORD", "DAPP_STORE_KEYSTORE_PASSWORD", "ANDROID_KEYSTORE_PASSWORD")
+)
+val dappStoreKeyAlias = readConfigAny(
+    listOf("SOLANA_MOBILE_KEY_ALIAS", "DAPP_STORE_KEY_ALIAS", "ANDROID_KEY_ALIAS")
+)
+val dappStoreKeyPassword = readConfigAny(
+    listOf("SOLANA_MOBILE_KEY_PASSWORD", "DAPP_STORE_KEY_PASSWORD", "ANDROID_KEY_PASSWORD")
+)
+val dappStoreKeystoreFile = if (dappStoreKeystorePath.isNotEmpty()) {
+    val direct = file(dappStoreKeystorePath)
+    if (direct.exists()) direct else rootProject.file(dappStoreKeystorePath)
+} else {
+    null
+}
+val hasDappStoreSigning =
+    dappStoreKeystoreFile != null &&
+        dappStoreKeystoreFile.exists() &&
+        dappStoreKeystorePassword.isNotEmpty() &&
+        dappStoreKeyAlias.isNotEmpty() &&
+        dappStoreKeyPassword.isNotEmpty()
 
 val apiBaseUrl = readConfig("ACTAKE_API_BASE_URL", "https://actake.vercel.app").trimEnd('/')
+val solanaCluster = readConfig("ACTAKE_SOLANA_CLUSTER", "devnet").lowercase()
 val escrowProgramId = readConfig(
     "ACTAKE_ESCROW_PROGRAM_ID",
-    "ACTKescrow111111111111111111111111111111111"
+    "8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1"
 )
 val escrowWallet = readConfig("ACTAKE_ESCROW_WALLET", "")
+val appVersionCode = readConfigAny(
+    listOf("SOLANA_MOBILE_VERSION_CODE", "ACTAKE_VERSION_CODE"),
+    "1"
+).toIntOrNull()?.coerceAtLeast(1) ?: 1
+val appVersionName = readConfigAny(
+    listOf("SOLANA_MOBILE_VERSION_NAME", "ACTAKE_VERSION_NAME"),
+    "1.0.0"
+)
 
 android {
     namespace = "app.actake.mobile"
@@ -44,8 +79,8 @@ android {
         applicationId = "app.actake.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -60,18 +95,19 @@ android {
         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
         buildConfigField("String", "ESCROW_PROGRAM_ID", "\"$escrowProgramId\"")
         buildConfigField("String", "ESCROW_WALLET", "\"$escrowWallet\"")
-        buildConfigField("String", "SOLANA_CLUSTER", "\"devnet\"")
+        buildConfigField("String", "SOLANA_CLUSTER", "\"$solanaCluster\"")
     }
 
     signingConfigs {
-        if (hasReleaseSigning) {
-            create("release") {
-                storeFile = rootProject.file(releaseStoreFile)
-                storePassword = releaseStorePassword
-                keyAlias = releaseKeyAlias
-                keyPassword = releaseKeyPassword
+        if (hasDappStoreSigning) {
+            create("dappStore") {
+                storeFile = dappStoreKeystoreFile
+                storePassword = dappStoreKeystorePassword
+                keyAlias = dappStoreKeyAlias
+                keyPassword = dappStoreKeyPassword
                 enableV1Signing = true
                 enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -80,8 +116,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
+            if (hasDappStoreSigning) {
+                signingConfig = signingConfigs.getByName("dappStore")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

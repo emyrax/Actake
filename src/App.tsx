@@ -167,6 +167,7 @@ export default function App() {
     readTrackPoolIdFromLocation()
   );
   const [exploreRefreshKey, setExploreRefreshKey] = useState(0);
+  const [pinnedExploreId, setPinnedExploreId] = useState<string | null>(null);
   const [activeLobbyPoolId, setActiveLobbyPoolId] = useState<string | null>(() =>
     readPoolIdFromPathname()
   );
@@ -1018,6 +1019,8 @@ export default function App() {
           ? {
               id: stakeId,
               name: resolvedTitle,
+              creatorPubkey: wallet.publicKey,
+              participantWallets: [wallet.publicKey],
               categoryLabel: `Public Pool · ${resolvedDays === 1 ? 'One-Time' : `${resolvedDays}-Day Cycle`}`,
               description:
                 params.motivationNote?.trim() ||
@@ -1076,7 +1079,8 @@ export default function App() {
 
       let persistedPublicToServer = false;
       let serverError = 'Unable to validate pool transaction on Solana Devnet.';
-      for (let attempt = 0; attempt < 3; attempt++) {
+      const maxPublishAttempts = 8;
+      for (let attempt = 0; attempt < maxPublishAttempts; attempt++) {
         try {
           const poolResp = await fetch('/api/pools', {
             method: 'POST',
@@ -1108,15 +1112,21 @@ export default function App() {
           }
           const body = (await poolResp.json().catch(() => ({}))) as { error?: string };
           serverError = body.error || serverError;
-          if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(serverError)) {
-            await new Promise((r) => window.setTimeout(r, 1200));
+          if (
+            attempt < maxPublishAttempts - 1 &&
+            (/not found on Solana Devnet|indexing|not confirmed|timeout|503|502|504/i.test(serverError) ||
+              poolResp.status >= 500)
+          ) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
             continue;
           }
           break;
         } catch (err) {
           serverError = err instanceof Error ? err.message : serverError;
-          if (attempt < 2) {
-            await new Promise((r) => window.setTimeout(r, 1200));
+          if (attempt < maxPublishAttempts - 1) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
             continue;
           }
         }
@@ -1131,7 +1141,8 @@ export default function App() {
             : prev.squads,
       }));
 
-      if (resolvedVisibility === 'community') {
+      if (resolvedVisibility === 'community' && persistedPublicToServer) {
+        setPinnedExploreId(newStake.id);
         bumpExploreRefresh();
       }
       void refreshTreasurySummary();
@@ -1153,11 +1164,13 @@ export default function App() {
           : 'Stake Transferred to Escrow',
         resolvedVisibility === 'community'
           ? persistedPublicToServer
-            ? `${resolvedTitle} is live on Explore for everyone to join · ${settledLabel} locked (${scheduleLabel}, $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock).`
+            ? `${resolvedTitle} is pinned at the top of Explore for everyone to join · ${settledLabel} locked (${scheduleLabel}, $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock).`
             : `${resolvedTitle} could not be listed publicly: ${serverError}`
           : `${resolvedTitle} · ${settledLabel} locked (${scheduleLabel}, $${payoutPreview.baseDailyPrincipal.toFixed(2)}/day unlock) for ${timeLabel}.`
       );
-      setActiveTab('home');
+      setActiveTab(
+        resolvedVisibility === 'community' && persistedPublicToServer ? 'squads' : 'home'
+      );
     } finally {
       setSubmittingStake(false);
     }
@@ -2199,7 +2212,13 @@ export default function App() {
                 onClearPreset={handleClearPendingExplorePreset}
                 onClearInitialVisibility={() => setPendingCreateVisibility(null)}
                 onClearTrackPoolNavigation={() => setPendingTrackPoolId(null)}
-                onPublicPoolCreated={bumpExploreRefresh}
+                onPublicPoolCreated={(poolId) => {
+                  if (poolId) {
+                    setPinnedExploreId(poolId);
+                    setActiveTab('squads');
+                  }
+                  bumpExploreRefresh();
+                }}
                 onAddCustomCategory={(cat) =>
                   updateUserData((prev) => ({
                     ...prev,
@@ -2218,6 +2237,7 @@ export default function App() {
                 walletPubkey={wallet.publicKey}
                 escrowWallet={treasuryConfig?.escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET}
                 initialHuntId={activeHuntId}
+                refreshKey={exploreRefreshKey}
                 onActiveHuntChange={(nextId) => {
                   setActiveHuntId(nextId);
                   if (typeof window !== 'undefined') {
@@ -2230,7 +2250,10 @@ export default function App() {
                 }}
                 onFundHuntEscrow={handleFundGeoDropEscrow}
                 onSignClaimTx={handleSignGeoDropClaimTx}
-                onHuntCreated={() => bumpExploreRefresh()}
+                onHuntCreated={(hunt) => {
+                  setPinnedExploreId(hunt.id);
+                  bumpExploreRefresh();
+                }}
                 onHuntClaimed={(receipt) => {
                   bumpExploreRefresh();
                   const claimEntry: HistoryEntry = {
@@ -2274,6 +2297,7 @@ export default function App() {
                 squads={userData.squads}
                 walletPubkey={wallet.publicKey}
                 exploreRefreshKey={exploreRefreshKey}
+                pinnedListingId={pinnedExploreId}
                 onOpenSquadLobby={navigateToSquadLobby}
                 onOpenTrackPool={navigateToTrackPool}
                 onOpenHunt={(huntId) => navigateToHunt(huntId)}

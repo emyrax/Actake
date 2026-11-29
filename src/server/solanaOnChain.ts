@@ -140,8 +140,8 @@ export async function verifySolanaTransactionOnChain(params: {
     };
   } | null = null;
 
-  // Retry up to 8 times (~7.5s window) so freshly-broadcast wallet / Pollar signatures finish indexing on Devnet RPC
-  const maxAttempts = 8;
+  // Retry up to 16 times (~20s window) so freshly-broadcast wallet / Pollar signatures finish indexing on Devnet RPC
+  const maxAttempts = 16;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const [statusRes, txRes] = await Promise.all([
       rpcCall<{
@@ -180,13 +180,13 @@ export async function verifySolanaTransactionOnChain(params: {
       break;
     }
     if (attempt < maxAttempts - 1) {
-      await sleep(900);
+      await sleep(attempt < 4 ? 1000 : 1350);
     }
   }
 
   if (!statusEntry && !txEntry) {
     throw new Error(
-      `${label} was not found on Solana Devnet (${sig.slice(0, 14)}...). Make sure your wallet is on Devnet with SOL for gas and try again.`
+      `${label} was not found on Solana Devnet (${sig.slice(0, 14)}...). Solana Devnet indexing may still be in progress—please wait a moment and retry.`
     );
   }
 

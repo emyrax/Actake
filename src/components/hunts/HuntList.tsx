@@ -15,6 +15,7 @@ interface HuntListProps {
   loading: boolean;
   error: string | null;
   walletPubkey: string;
+  pinnedHuntId?: string | null;
   /** Optional user location (ONLY populated if the user explicitly opted into location) */
   userCoords: GeoCoordinate | null;
   joiningHuntId: string | null;
@@ -23,11 +24,18 @@ interface HuntListProps {
   onOpenCreate: () => void;
 }
 
+function shortenWalletAddr(addr: string): string {
+  const clean = (addr || '').trim();
+  if (clean.length <= 10) return clean || 'Unknown';
+  return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
+
 export const HuntList: React.FC<HuntListProps> = ({
   hunts,
   loading,
   error,
   walletPubkey,
+  pinnedHuntId = null,
   userCoords,
   joiningHuntId,
   onRetry,
@@ -97,10 +105,15 @@ export const HuntList: React.FC<HuntListProps> = ({
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
       {hunts.map((hunt) => {
-        const alreadyJoined = hunt.participants.includes(walletPubkey);
-        const alreadyClaimed = hunt.claimedBy.includes(walletPubkey);
+        const cleanWallet = walletPubkey.trim();
+        const participantWallets = hunt.participantWallets || hunt.participants || [];
+        const isCreator = Boolean(cleanWallet && hunt.creatorWallet === cleanWallet);
+        const alreadyJoined =
+          isCreator || Boolean(cleanWallet && participantWallets.includes(cleanWallet));
+        const alreadyClaimed = Boolean(cleanWallet && hunt.claimedBy.includes(cleanWallet));
         const soldOut = hunt.claimsRemaining <= 0;
         const isJoining = joiningHuntId === hunt.id;
+        const isPinned = Boolean(pinnedHuntId && hunt.id === pinnedHuntId);
 
         const distanceMeters = userCoords
           ? computeHaversineMeters(
@@ -125,9 +138,37 @@ export const HuntList: React.FC<HuntListProps> = ({
         return (
           <article
             key={hunt.id}
-            className="actake-card p-6 flex flex-col justify-between gap-5 transition-transform duration-200 hover:-translate-y-0.5"
+            className={`actake-card p-6 flex flex-col justify-between gap-5 transition-transform duration-200 hover:-translate-y-0.5 ${
+              isPinned ? 'ring-2 ring-[#F16A2E]/60 border-[#F16A2E]/60' : ''
+            }`}
           >
             <div className="space-y-3.5">
+              {/* Creator wallet identity + pin status */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span
+                  title={hunt.creatorWallet}
+                  className={`font-mono font-semibold inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border ${
+                    isCreator
+                      ? 'bg-[#FFF3EC] border-[#F6C8AF] text-[#C84D16]'
+                      : 'bg-[#F8F3EF] border-[#EAE0D8] text-[#5B5551]'
+                  }`}
+                >
+                  <span>{isCreator ? 'Created by You' : 'Creator'}</span>
+                  <span className="opacity-75">·</span>
+                  <span>{shortenWalletAddr(hunt.creatorWallet)}</span>
+                </span>
+
+                {isPinned ? (
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#F16A2E] text-white font-bold text-[10px]">
+                    Just Published
+                  </span>
+                ) : alreadyJoined && !isCreator ? (
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#EEF9F1] border border-[#BBF7D0] text-[#15803D] font-bold text-[10px]">
+                    Joined
+                  </span>
+                ) : null}
+              </div>
+
               {/* Top line: optional brand thumbnail + landmark + numeric reward */}
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-3 min-w-0">
@@ -184,7 +225,7 @@ export const HuntList: React.FC<HuntListProps> = ({
               <div className="flex items-center justify-between text-[11px] text-[#7D7672] tabular-nums">
                 <span className="inline-flex items-center gap-1">
                   <Users className="w-3.5 h-3.5" />
-                  {hunt.participants.length} hunters joined
+                  {participantWallets.length} hunter{participantWallets.length === 1 ? '' : 's'} joined
                 </span>
                 <span className="font-mono">
                   {hunt.targetLat.toFixed(4)}, {hunt.targetLng.toFixed(4)}

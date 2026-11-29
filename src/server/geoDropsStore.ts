@@ -15,10 +15,27 @@ import {
 } from './supabaseClient.ts';
 import { loadDiskSection, saveDiskSection } from './sharedDiskPersistence.ts';
 
+let geoDropsSchemaMissingUntil = 0;
+
+function isGeoDropsMissingSchemaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: string; message?: string };
+  const code = String(obj.code || '');
+  const msg = String(obj.message || '');
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    /could not find the table|schema cache|does not exist/i.test(msg)
+  );
+}
+
 function getGeoDropsSupabase(): {
   client: SupabaseClient | null;
   mode: 'service-role' | 'public' | 'memory';
 } {
+  if (Date.now() < geoDropsSchemaMissingUntil) {
+    return { client: null, mode: 'memory' };
+  }
   const resolved = getServerSupabaseClient();
   return { client: resolved.client, mode: resolved.mode };
 }
@@ -29,7 +46,29 @@ function handleGeoDropsSupabaseError(
 ): void {
   if (isSupabaseAuthKeyError(err)) {
     markSupabaseKeyRejected(attemptedMode, err);
+    return;
   }
+  if (isGeoDropsMissingSchemaError(err)) {
+    geoDropsSchemaMissingUntil = Date.now() + 30_000;
+  }
+}
+
+function normalizeHuntWallets(hunt: GeoHuntRecord): GeoHuntRecord {
+  const creator = (hunt.creatorWallet || '').trim();
+  const baseParticipants = Array.isArray(hunt.participants) ? hunt.participants : [];
+  const mergedParticipants = Array.from(
+    new Set([creator, ...baseParticipants].map((w) => String(w || '').trim()).filter(Boolean))
+  );
+  const cleanedClaimed = Array.from(
+    new Set((Array.isArray(hunt.claimedBy) ? hunt.claimedBy : []).map((w) => String(w || '').trim()).filter(Boolean))
+  );
+  return {
+    ...hunt,
+    creatorWallet: creator,
+    participants: mergedParticipants,
+    participantWallets: mergedParticipants,
+    claimedBy: cleanedClaimed,
+  };
 }
 
 const SEED_ESCROW =
@@ -134,7 +173,7 @@ function seedInitialGeoHunts(): void {
   if (Array.isArray(saved.hunts)) {
     for (const h of saved.hunts) {
       if (h?.id && !LEGACY_DEMO_HUNT_IDS.has(h.id)) {
-        memoryHunts.set(h.id, h);
+        memoryHunts.set(h.id, normalizeHuntWallets(h));
       }
     }
   }
@@ -207,16 +246,21 @@ function hydrateRow(
   participantRows: SupabaseParticipantRow[]
 ): GeoHuntRecord {
   const matching = participantRows.filter((p) => p.hunt_id === row.id);
-  const participants = Array.from(new Set(matching.map((p) => p.wallet_pubkey)));
+  const creatorWallet = String(row.creator_wallet || '').trim();
+  const participants = Array.from(
+    new Set(
+      [creatorWallet, ...matching.map((p) => String(p.wallet_pubkey || '').trim())].filter(Boolean)
+    )
+  );
   const claimedBy = Array.from(
-    new Set(matching.filter((p) => p.has_claimed).map((p) => p.wallet_pubkey))
+    new Set(matching.filter((p) => p.has_claimed).map((p) => String(p.wallet_pubkey || '').trim()).filter(Boolean))
   );
   return {
     id: row.id,
     title: row.title,
     landmarkName: row.landmark_name,
     loreHint: row.lore_hint || '',
-    creatorWallet: row.creator_wallet,
+    creatorWallet,
     huntEscrowPubkey: row.hunt_escrow_pubkey,
     fundingTxSignature: row.funding_tx_signature || '',
     tokenSymbol: row.token_symbol === 'SKR' ? 'SKR' : 'USDC',
@@ -232,6 +276,7 @@ function hydrateRow(
     arAsset: row.ar_asset ?? null,
     isPublic: Boolean(row.is_public),
     participants,
+    participantWallets: participants,
     claimedBy,
     createdAt: row.created_at,
   };
@@ -256,7 +301,68 @@ function sortPublicHuntsUserFirst(hunts: GeoHuntRecord[]): GeoHuntRecord[] {
   });
 }
 
-export async function listPublicGeoHunts(): Promise<{
+function filterHuntsByWalletScope(
+  hunts: GeoHuntRecord[],
+  options?: { wallet?: string | null; scope?: 'all' | 'created' | 'joined' }
+): GeoHuntRecord[] {
+  const wallet = (options?.wallet || '').trim();
+  const scope = options?.scope || 'all';
+  if (!wallet || scope === 'all') return hunts;
+  if (scope === 'created') {
+    return hunts.filter((h) => h.creatorWallet === wallet);
+  }
+  return hunts.filter(
+    (h) => h.creatorWallet === wallet || h.participants.includes(wallet)
+  );
+}
+
+export async function findGeoHuntByFundingTx(
+  fundingTxSignature: string
+): Promise<GeoHuntRecord | null> {
+  seedInitialGeoHunts();
+  const cleanSig = fundingTxSignature.trim();
+  if (!cleanSig) return null;
+
+  for (const hunt of memoryHunts.values()) {
+    if (hunt.fundingTxSignature === cleanSig) {
+      return normalizeHuntWallets(hunt);
+    }
+  }
+
+  const { client: sb, mode } = getGeoDropsSupabase();
+  if (sb && mode !== 'memory') {
+    try {
+      const { data: row, error } = await sb
+        .from('geo_hunts')
+        .select('*')
+        .eq('funding_tx_signature', cleanSig)
+        .maybeSingle();
+      if (error) {
+        handleGeoDropsSupabaseError(error, mode);
+      } else if (row) {
+        const { data: pRows } = await sb
+          .from('hunt_participants')
+          .select('hunt_id, wallet_pubkey, has_claimed')
+          .eq('hunt_id', (row as SupabaseGeoHuntRow).id);
+        const hydrated = hydrateRow(
+          row as SupabaseGeoHuntRow,
+          Array.isArray(pRows) ? (pRows as SupabaseParticipantRow[]) : []
+        );
+        memoryHunts.set(hydrated.id, hydrated);
+        return hydrated;
+      }
+    } catch (err) {
+      handleGeoDropsSupabaseError(err, mode);
+    }
+  }
+
+  return null;
+}
+
+export async function listPublicGeoHunts(options?: {
+  wallet?: string | null;
+  scope?: 'all' | 'created' | 'joined';
+}): Promise<{
   storageMode: 'supabase' | 'memory';
   hunts: GeoHuntRecord[];
 }> {
@@ -290,29 +396,37 @@ export async function listPublicGeoHunts(): Promise<{
         const hydrated = (huntRows as SupabaseGeoHuntRow[]).map((row) =>
           hydrateRow(row, participantRows)
         );
-        // Merge Supabase records + any local memory records/starters (deduped by id, Supabase authoritative)
+        // Merge Supabase records + any local memory records (deduped by id, Supabase authoritative)
         const merged = new Map<string, GeoHuntRecord>();
         for (const h of hydrated) {
           merged.set(h.id, h);
         }
         for (const mem of memoryHunts.values()) {
           if (mem.isPublic && !merged.has(mem.id)) {
-            merged.set(mem.id, mem);
+            merged.set(mem.id, normalizeHuntWallets(mem));
           }
         }
         return {
           storageMode: 'supabase',
-          hunts: sortPublicHuntsUserFirst(Array.from(merged.values())),
+          hunts: filterHuntsByWalletScope(
+            sortPublicHuntsUserFirst(Array.from(merged.values())),
+            options
+          ),
         };
       }
     } catch (err) {
       handleGeoDropsSupabaseError(err, mode);
-      // Fall back cleanly to memory store if geo_hunts table hasn't been migrated yet
+      // Fall back cleanly to memory/disk store if geo_hunts table hasn't been migrated yet
     }
   }
 
-  const hunts = sortPublicHuntsUserFirst(
-    Array.from(memoryHunts.values()).filter((h) => h.isPublic)
+  const hunts = filterHuntsByWalletScope(
+    sortPublicHuntsUserFirst(
+      Array.from(memoryHunts.values())
+        .filter((h) => h.isPublic)
+        .map((h) => normalizeHuntWallets(h))
+    ),
+    options
   );
 
   return { storageMode: 'memory', hunts };
@@ -362,12 +476,13 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
   const polygon = normalizePolygon(input.geofencePolygon);
   const createdAt = new Date().toISOString();
 
-  const record: GeoHuntRecord = {
+  const creator = input.creatorWallet.trim();
+  const record: GeoHuntRecord = normalizeHuntWallets({
     id,
     title: input.title.trim(),
     landmarkName: input.landmarkName.trim(),
     loreHint: input.loreHint.trim(),
-    creatorWallet: input.creatorWallet.trim(),
+    creatorWallet: creator,
     huntEscrowPubkey: input.huntEscrowPubkey.trim(),
     fundingTxSignature: input.fundingTxSignature.trim(),
     tokenSymbol: input.tokenSymbol,
@@ -381,10 +496,11 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
     geofencePolygon: polygon,
     arAsset: input.arAsset ?? null,
     isPublic: input.isPublic !== false,
-    participants: [input.creatorWallet.trim()],
+    participants: [creator],
+    participantWallets: [creator],
     claimedBy: [],
     createdAt,
-  };
+  });
 
   memoryHunts.set(record.id, record);
   persistGeoHuntsToDisk();
@@ -449,10 +565,10 @@ export async function joinGeoHunt(
     ? existing.participants
     : [...existing.participants, walletPubkey];
 
-  const updated: GeoHuntRecord = {
+  const updated: GeoHuntRecord = normalizeHuntWallets({
     ...existing,
     participants: updatedParticipants,
-  };
+  });
 
   memoryHunts.set(huntId, updated);
   persistGeoHuntsToDisk();

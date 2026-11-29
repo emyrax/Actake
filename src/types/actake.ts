@@ -249,6 +249,8 @@ export interface SquadMemberStanding {
 export interface SquadPool {
   id: string;
   name: string;
+  creatorPubkey?: string;
+  participantWallets?: string[];
   description?: string;
   categoryLabel?: string;
   verificationRule?: string;

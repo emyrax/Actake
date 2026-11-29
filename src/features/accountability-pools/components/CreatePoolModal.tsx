@@ -80,12 +80,14 @@ export const CreatePoolModal: React.FC<CreatePoolModalProps> = ({
   const [locatingGym, setLocatingGym] = useState(false);
   const [enableSeamlessKey, setEnableSeamlessKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState<string>('Signing on Solana...');
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setVisibility(initialVisibility);
       setError(null);
+      setSubmitStatus('Signing on Solana...');
     }
   }, [open, initialVisibility]);
 
@@ -308,51 +310,73 @@ export const CreatePoolModal: React.FC<CreatePoolModalProps> = ({
 
       let createdPool: StepStakePool | null = null;
       let lastError = 'Pool creation transaction succeeded, but sync failed.';
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const resp = await fetch('/api/step-stake/pools', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: trimmedTitle,
-            visibility,
-            creatorPubkey: wallet.publicKey,
-            creatorDisplayName: wallet.username
-              ? `@${wallet.username}`
-              : wallet.walletName || undefined,
-            category,
-            tokenSymbol,
-            stakeAmount,
-            targetMetric,
-            durationDays: clampedDays,
-            skrMultiplierBps,
-            gymLocationName: category === 1 ? gymLocationName.trim() || 'Target Gym' : null,
-            gymLat: parsedLat,
-            gymLng: parsedLng,
-            poolNumericId,
-            poolPda: txRes.poolPda,
-            vaultPda: txRes.vaultPda,
-            createTxSignature: txRes.signature,
-            paidVia,
-            onchainMode: txRes.onchainMode,
-            autoJoinCreator: true,
-            creatorSessionDelegate: delegatePubkey,
-          }),
-        });
+      const maxAttempts = 8;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        setSubmitStatus(
+          attempt === 0
+            ? 'Confirming on Solana Devnet...'
+            : `Confirming on Devnet (${attempt + 1}/${maxAttempts})...`
+        );
+        try {
+          const resp = await fetch('/api/step-stake/pools', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: trimmedTitle,
+              visibility,
+              creatorPubkey: wallet.publicKey,
+              creatorDisplayName: wallet.username
+                ? `@${wallet.username}`
+                : wallet.walletName || undefined,
+              category,
+              tokenSymbol,
+              stakeAmount,
+              targetMetric,
+              durationDays: clampedDays,
+              skrMultiplierBps,
+              gymLocationName: category === 1 ? gymLocationName.trim() || 'Target Gym' : null,
+              gymLat: parsedLat,
+              gymLng: parsedLng,
+              poolNumericId,
+              poolPda: txRes.poolPda,
+              vaultPda: txRes.vaultPda,
+              createTxSignature: txRes.signature,
+              paidVia,
+              onchainMode: txRes.onchainMode,
+              autoJoinCreator: true,
+              creatorSessionDelegate: delegatePubkey,
+            }),
+          });
 
-        const data = (await resp.json().catch(() => ({}))) as {
-          pool?: StepStakePool;
-          error?: string;
-        };
-        if (resp.ok && data.pool) {
-          createdPool = data.pool;
+          const data = (await resp.json().catch(() => ({}))) as {
+            pool?: StepStakePool;
+            error?: string;
+          };
+          if (resp.ok && data.pool) {
+            createdPool = data.pool;
+            break;
+          }
+          lastError = data.error || lastError;
+          if (
+            attempt < maxAttempts - 1 &&
+            (/not found on Solana Devnet|indexing|not confirmed|timeout|503|502|504/i.test(lastError) ||
+              resp.status >= 500)
+          ) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
+            continue;
+          }
+          break;
+        } catch (networkErr) {
+          lastError =
+            networkErr instanceof Error ? networkErr.message : 'Network error syncing track pool.';
+          if (attempt < maxAttempts - 1) {
+            const delayMs = Math.min(3500, 1500 + attempt * 400);
+            await new Promise((r) => window.setTimeout(r, delayMs));
+            continue;
+          }
           break;
         }
-        lastError = data.error || lastError;
-        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
-          await new Promise((r) => window.setTimeout(r, 1200));
-          continue;
-        }
-        break;
       }
 
       if (!createdPool) {
@@ -777,7 +801,7 @@ export const CreatePoolModal: React.FC<CreatePoolModalProps> = ({
               {submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Signing on Solana...</span>
+                  <span>{submitStatus}</span>
                 </>
               ) : (
                 <>

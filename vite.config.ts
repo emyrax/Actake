@@ -12,7 +12,9 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        manifest: false,
         includeAssets: [
+          'manifest.json',
           'favicon.ico',
           'favicon-32x32.png',
           'apple-touch-icon.png',
@@ -21,45 +23,16 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'Actake — Solana Accountability & AR GeoDrops',
-          short_name: 'Actake',
-          description:
-            'Stake USDC or SKR on daily habits verified via live AI camera, join community accountability pools, and explore real-world 3D AR GeoDrops on Solana.',
-          theme_color: '#F16A2E',
-          background_color: '#FAF7F3',
-          display: 'standalone',
-          orientation: 'portrait',
-          start_url: '/',
-          scope: '/',
-          categories: ['lifestyle', 'productivity', 'games'],
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
         workbox: {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/actions\.json/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/actions\.json/,
+            /^\/manifest\.json$/,
+            /^\/manifest\.webmanifest$/,
+          ],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

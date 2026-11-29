@@ -96,6 +96,7 @@ export interface GeoHuntRecord {
   arAsset?: GeoDropArAsset | null;
   isPublic: boolean;
   participants: string[];
+  participantWallets?: string[];
   claimedBy: string[];
   createdAt: string;
 }

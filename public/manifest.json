@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Actake",
+  "short_name": "Actake",
+  "description": "Stake USDC or SKR on daily habits verified via live AI camera, join community accountability pools, and explore real-world 3D AR GeoDrops on Solana.",
+  "scope": "/",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#F16A2E",
+  "background_color": "#FAF7F3",
+  "categories": ["lifestyle", "productivity", "games"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

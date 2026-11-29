@@ -66,6 +66,7 @@ interface SquadsViewProps {
   squads: SquadPool[];
   walletPubkey?: string;
   exploreRefreshKey?: number;
+  pinnedListingId?: string | null;
   onToggleReaction: (squadId: string, feedId: string, kind: 'like' | 'fire') => void;
   onOpenCreateCommunity: () => void;
   onOpenSquadLobby: (poolId: string) => void;
@@ -77,6 +78,7 @@ interface SquadsViewProps {
 
 type ExploreSection = 'all' | 'habits' | 'tracks' | 'hunts' | 'feed' | 'templates';
 type TokenFilter = 'all' | 'USDC' | 'SKR';
+type WalletScopeFilter = 'all' | 'created' | 'joined';
 type LeaderboardFilter = 'all' | 'verified' | 'active' | 'slashed';
 type PoolRightView = 'leaderboard' | 'feed';
 
@@ -92,6 +94,9 @@ interface HabitPack {
 interface ExploreApiHabitPool {
   id: string;
   title: string;
+  creatorPubkey?: string;
+  creatorWallet?: string;
+  participantWallets?: string[];
   categoryId?: string;
   tokenSymbol: TokenType;
   stakeAmount: number;
@@ -106,7 +111,11 @@ interface ExploreApiHabitPool {
   isStarter?: boolean;
 }
 
-type ExploreTrackPool = StepStakePool & { isStarter?: boolean };
+type ExploreTrackPool = StepStakePool & {
+  creatorWallet?: string;
+  participantWallets?: string[];
+  isStarter?: boolean;
+};
 type ExploreGeoHunt = GeoHuntRecord & { isStarter?: boolean };
 
 interface ExplorePublicResponse {
@@ -253,6 +262,13 @@ function parseTimestampMs(iso?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function shortenWalletTag(addr?: string | null): string {
+  const clean = (addr || '').trim();
+  if (!clean) return 'Unknown';
+  if (clean.length <= 10) return clean;
+  return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
+
 function formatShortTimeAgo(iso?: string): string {
   const ts = parseTimestampMs(iso);
   if (!ts) return 'Recently';
@@ -344,6 +360,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   squads,
   walletPubkey,
   exploreRefreshKey = 0,
+  pinnedListingId = null,
   onToggleReaction,
   onOpenCreateCommunity,
   onOpenSquadLobby,
@@ -356,6 +373,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   const [section, setSection] = useState<ExploreSection>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [tokenFilter, setTokenFilter] = useState<TokenFilter>('all');
+  const [walletScope, setWalletScope] = useState<WalletScopeFilter>('all');
   const [feedSort, setFeedSort] = useState<'recent' | 'popular'>('recent');
   const [openedPoolId, setOpenedPoolId] = useState<string | null>(null);
   const [aboutExpanded, setAboutExpanded] = useState(false);
@@ -395,9 +413,15 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
             const h12 = p.alarmHour % 12 === 0 ? 12 : p.alarmHour % 12;
             const timeLabel = `${String(h12).padStart(2, '0')}:${String(p.alarmMinute).padStart(2, '0')} ${period}`;
             const lobbyUrl = buildSquadLobbyUrl(p.id);
+            const creator = (p.creatorWallet || p.creatorPubkey || '').trim();
+            const participantWallets = Array.from(
+              new Set([creator, ...(Array.isArray(p.participantWallets) ? p.participantWallets : [])].filter(Boolean))
+            );
             return {
               id: p.id,
               name: p.title,
+              creatorPubkey: creator || undefined,
+              participantWallets,
               categoryLabel: `Community Pool · ${p.totalDays || 7}-Day Cycle`,
               description:
                 p.environmentHint ||
@@ -408,7 +432,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
               alarmMinute: p.alarmMinute,
               stakeAmount: p.stakeAmount,
               token: p.tokenSymbol === 'SKR' ? 'SKR' : 'USDC',
-              memberCount: Math.max(1, p.participantCount || 1),
+              memberCount: Math.max(1, p.participantCount || participantWallets.length || 1),
               checkedInPct: 92,
               totalPot: Math.max(p.stakeAmount, p.totalStaked || p.stakeAmount),
               slashedPot: p.slashedPotAvailable || 0,
@@ -423,11 +447,50 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
       }
 
       if (Array.isArray(data.trackPools)) {
-        setPublicTrackPools(data.trackPools.filter((p) => p.visibility === 'community'));
+        setPublicTrackPools(
+          data.trackPools
+            .filter((p) => p.visibility === 'community')
+            .map((p) => {
+              const creator = (p.creatorWallet || p.creatorPubkey || '').trim();
+              const participantWallets = Array.from(
+                new Set([
+                  creator,
+                  ...(Array.isArray(p.participantWallets) ? p.participantWallets : []),
+                  ...(Array.isArray(p.participants)
+                    ? p.participants.map((part) => part.walletPubkey)
+                    : []),
+                ].filter(Boolean))
+              );
+              return {
+                ...p,
+                creatorWallet: creator,
+                participantWallets,
+              };
+            })
+        );
       }
 
       if (Array.isArray(data.hunts)) {
-        setExploreHunts(data.hunts.filter((h) => h.isPublic));
+        setExploreHunts(
+          data.hunts
+            .filter((h) => h.isPublic)
+            .map((h) => {
+              const creator = (h.creatorWallet || '').trim();
+              const participantWallets = Array.from(
+                new Set([
+                  creator,
+                  ...(Array.isArray(h.participantWallets) ? h.participantWallets : []),
+                  ...(Array.isArray(h.participants) ? h.participants : []),
+                ].filter(Boolean))
+              );
+              return {
+                ...h,
+                creatorWallet: creator,
+                participants: participantWallets,
+                participantWallets,
+              };
+            })
+        );
       }
 
       if (Array.isArray(data.liveFeed)) {
@@ -445,6 +508,16 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   useEffect(() => {
     void fetchExploreCatalog(false);
   }, [fetchExploreCatalog, exploreRefreshKey]);
+
+  // When a newly created listing is pinned, surface it immediately at top of All Live
+  useEffect(() => {
+    if (!pinnedListingId) return;
+    setSection('all');
+    setSearchQuery('');
+    setTokenFilter('all');
+    setWalletScope('all');
+    setOpenedPoolId(null);
+  }, [pinnedListingId]);
 
   // Live 15s background polling & window focus refresh
   useEffect(() => {
@@ -551,6 +624,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
 
   // Merge authoritative live server pools + locally synced user pools (never legacy demo IDs), newest first
   const mergedSquads = useMemo(() => {
+    const cleanWallet = (walletPubkey || '').trim();
     const byId = new Map<string, SquadPool & { isStarter?: boolean; createdAtMs?: number }>();
     for (const sp of serverPools) {
       if (LEGACY_DEMO_HABIT_IDS.has(sp.id)) continue;
@@ -560,14 +634,33 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
       if (LEGACY_DEMO_HABIT_IDS.has(s.id)) continue;
       const existing = byId.get(s.id);
       if (existing) {
+        const mergedWallets = Array.from(
+          new Set([
+            ...(existing.participantWallets || []),
+            ...(s.participantWallets || []),
+            ...(existing.creatorPubkey ? [existing.creatorPubkey] : []),
+            ...(s.creatorPubkey ? [s.creatorPubkey] : []),
+          ].filter(Boolean))
+        );
         byId.set(s.id, {
           ...existing,
+          creatorPubkey: existing.creatorPubkey || s.creatorPubkey,
+          participantWallets: mergedWallets,
           feed: existing.feed.length > 0 ? existing.feed : s.feed,
         });
       } else {
         const canonicalUrl = buildSquadLobbyUrl(s.id);
+        const creator = s.creatorPubkey || cleanWallet || undefined;
+        const participantWallets = Array.from(
+          new Set([
+            ...(s.participantWallets || []),
+            ...(creator ? [creator] : []),
+          ].filter(Boolean))
+        );
         byId.set(s.id, {
           ...s,
+          creatorPubkey: creator,
+          participantWallets,
           blinkUrl: canonicalUrl,
           lobbyUrl: canonicalUrl,
           isStarter: false,
@@ -575,60 +668,106 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
         });
       }
     }
-    return Array.from(byId.values()).sort(
-      (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
-    );
-  }, [squads, serverPools]);
+    return Array.from(byId.values()).sort((a, b) => {
+      if (pinnedListingId) {
+        if (a.id === pinnedListingId && b.id !== pinnedListingId) return -1;
+        if (b.id === pinnedListingId && a.id !== pinnedListingId) return 1;
+      }
+      return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+    });
+  }, [squads, serverPools, walletPubkey, pinnedListingId]);
 
   const q = searchQuery.trim().toLowerCase();
+  const cleanViewerWallet = (walletPubkey || '').trim();
+
+  const matchesWalletOwnership = useCallback(
+    (creator?: string | null, participants?: string[]) => {
+      if (walletScope === 'all') return true;
+      if (!cleanViewerWallet) return false;
+      const cleanCreator = (creator || '').trim();
+      const walletList = participants || [];
+      if (walletScope === 'created') {
+        return cleanCreator === cleanViewerWallet;
+      }
+      return cleanCreator === cleanViewerWallet || walletList.includes(cleanViewerWallet);
+    },
+    [walletScope, cleanViewerWallet]
+  );
 
   const filteredHabitPools = useMemo(() => {
     return mergedSquads.filter((s) => {
       if (tokenFilter !== 'all' && s.token !== tokenFilter) return false;
+      if (!matchesWalletOwnership(s.creatorPubkey, s.participantWallets)) return false;
       if (!q) return true;
       const meta = resolvePoolMeta(s);
       return (
         s.name.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
         s.token.toLowerCase().includes(q) ||
         s.alarmTimeLabel.toLowerCase().includes(q) ||
         meta.description.toLowerCase().includes(q) ||
-        meta.categoryLabel.toLowerCase().includes(q)
+        meta.categoryLabel.toLowerCase().includes(q) ||
+        (s.creatorPubkey?.toLowerCase().includes(q) ?? false) ||
+        (s.participantWallets?.some((w) => w.toLowerCase().includes(q)) ?? false)
       );
     });
-  }, [mergedSquads, q, tokenFilter]);
+  }, [mergedSquads, q, tokenFilter, matchesWalletOwnership]);
 
   const filteredPublicTrackPools = useMemo(() => {
     return [...publicTrackPools]
       .filter((p) => {
         if (tokenFilter !== 'all' && p.tokenSymbol !== tokenFilter) return false;
+        const wallets =
+          p.participantWallets || p.participants.map((part) => part.walletPubkey);
+        if (!matchesWalletOwnership(p.creatorWallet || p.creatorPubkey, wallets)) return false;
         if (!q) return true;
         const meta = ACCOUNTABILITY_TRACKS[p.category];
         return (
           p.title.toLowerCase().includes(q) ||
+          p.id.toLowerCase().includes(q) ||
           p.tokenSymbol.toLowerCase().includes(q) ||
           meta.label.toLowerCase().includes(q) ||
           meta.shortLabel.toLowerCase().includes(q) ||
+          (p.creatorPubkey?.toLowerCase().includes(q) ?? false) ||
+          wallets.some((w) => w.toLowerCase().includes(q)) ||
           (p.gymLocationName?.toLowerCase().includes(q) ?? false)
         );
       })
-      .sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt));
-  }, [publicTrackPools, q, tokenFilter]);
+      .sort((a, b) => {
+        if (pinnedListingId) {
+          if (a.id === pinnedListingId && b.id !== pinnedListingId) return -1;
+          if (b.id === pinnedListingId && a.id !== pinnedListingId) return 1;
+        }
+        return parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt);
+      });
+  }, [publicTrackPools, q, tokenFilter, matchesWalletOwnership, pinnedListingId]);
 
   const filteredExploreHunts = useMemo(() => {
     return [...exploreHunts]
       .filter((h) => {
         if (tokenFilter !== 'all' && h.tokenSymbol !== tokenFilter) return false;
+        const wallets = h.participantWallets || h.participants || [];
+        if (!matchesWalletOwnership(h.creatorWallet, wallets)) return false;
         if (!q) return true;
         return (
           h.title.toLowerCase().includes(q) ||
+          h.id.toLowerCase().includes(q) ||
           h.landmarkName.toLowerCase().includes(q) ||
           h.loreHint.toLowerCase().includes(q) ||
           h.tokenSymbol.toLowerCase().includes(q) ||
+          h.creatorWallet.toLowerCase().includes(q) ||
+          wallets.some((w) => w.toLowerCase().includes(q)) ||
           (h.arAsset?.brandName?.toLowerCase().includes(q) ?? false)
         );
       })
-      .sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt));
-  }, [exploreHunts, q, tokenFilter]);
+      .sort((a, b) => {
+        if (pinnedListingId) {
+          if (a.id === pinnedListingId && b.id !== pinnedListingId) return -1;
+          if (b.id === pinnedListingId && a.id !== pinnedListingId) return 1;
+        }
+        return parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt);
+      });
+  }, [exploreHunts, q, tokenFilter, matchesWalletOwnership, pinnedListingId]);
 
   const filteredPacks = useMemo(() => {
     return EXPLORE_HABIT_PACKS.filter((p) => {
@@ -642,7 +781,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
     });
   }, [q, tokenFilter]);
 
-  // Unified "All Live" items: 100% real user-created public listings, newest first
+  // Unified "All Live" items: 100% real user-created public listings, pinned first then newest first
   const unifiedLiveItems = useMemo<UnifiedExploreItem[]>(() => {
     const items: UnifiedExploreItem[] = [
       ...filteredHabitPools.map((habit) => ({
@@ -668,8 +807,16 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
       })),
     ];
 
-    return items.sort((a, b) => b.createdAtMs - a.createdAtMs);
-  }, [filteredHabitPools, filteredPublicTrackPools, filteredExploreHunts]);
+    return items.sort((a, b) => {
+      if (pinnedListingId) {
+        const aId = a.habit?.id || a.track?.id || a.hunt?.id;
+        const bId = b.habit?.id || b.track?.id || b.hunt?.id;
+        if (aId === pinnedListingId && bId !== pinnedListingId) return -1;
+        if (bId === pinnedListingId && aId !== pinnedListingId) return 1;
+      }
+      return b.createdAtMs - a.createdAtMs;
+    });
+  }, [filteredHabitPools, filteredPublicTrackPools, filteredExploreHunts, pinnedListingId]);
 
   // Merge live server check-ins + local squad feed items (deduped by id)
   const allFeedEntries = useMemo(() => {
@@ -896,6 +1043,50 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
     }
   };
 
+  const renderWalletIdentityRow = (
+    listingId: string,
+    creatorWallet?: string | null,
+    participantWallets?: string[]
+  ) => {
+    const cleanCreator = (creatorWallet || '').trim();
+    const isCreator = Boolean(cleanViewerWallet && cleanCreator && cleanCreator === cleanViewerWallet);
+    const isJoined =
+      isCreator ||
+      Boolean(cleanViewerWallet && participantWallets?.includes(cleanViewerWallet));
+    const isPinned = Boolean(pinnedListingId && listingId === pinnedListingId);
+
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+        <span
+          title={cleanCreator || listingId}
+          className={`font-mono font-semibold inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${
+            isCreator
+              ? 'bg-[#FFF3EC] border-[#F6C8AF] text-[#C84D16]'
+              : 'bg-[#F8F3EF] border-[#EAE0D8] text-[#5B5551]'
+          }`}
+        >
+          <span>{isCreator ? 'Created by You' : 'Creator'}</span>
+          {cleanCreator && (
+            <>
+              <span className="opacity-70">·</span>
+              <span>{shortenWalletTag(cleanCreator)}</span>
+            </>
+          )}
+        </span>
+
+        {isPinned ? (
+          <span className="px-2 py-0.5 rounded-full bg-[#F16A2E] text-white font-bold">
+            Just Published
+          </span>
+        ) : isJoined && !isCreator ? (
+          <span className="px-2 py-0.5 rounded-full bg-[#EEF9F1] border border-[#BBF7D0] text-[#15803D] font-bold">
+            Joined
+          </span>
+        ) : null}
+      </div>
+    );
+  };
+
   const renderHabitCard = (sq: SquadPool & { isStarter?: boolean }) => {
     const sqMeta = resolvePoolMeta(sq);
     const dailySplit = calculateDailyPayoutBreakdown({
@@ -904,12 +1095,16 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
       token: sq.token,
       visibility: 'community',
     });
+    const isPinned = Boolean(pinnedListingId && sq.id === pinnedListingId);
     return (
       <div
         key={`habit-${sq.id}`}
-        className="actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all"
+        className={`actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all ${
+          isPinned ? 'ring-2 ring-[#F16A2E]/60 border-[#F16A2E]/60' : ''
+        }`}
       >
         <div className="space-y-3">
+          {renderWalletIdentityRow(sq.id, sq.creatorPubkey, sq.participantWallets)}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
@@ -998,12 +1193,18 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
     const meta = ACCOUNTABILITY_TRACKS[tp.category];
     const TrackIcon =
       tp.category === 0 ? Footprints : tp.category === 1 ? Dumbbell : BookOpen;
+    const isPinned = Boolean(pinnedListingId && tp.id === pinnedListingId);
+    const trackWallets =
+      tp.participantWallets || tp.participants.map((part) => part.walletPubkey);
     return (
       <div
         key={`track-${tp.id}`}
-        className="actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all"
+        className={`actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all ${
+          isPinned ? 'ring-2 ring-[#F16A2E]/60 border-[#F16A2E]/60' : ''
+        }`}
       >
         <div className="space-y-3">
+          {renderWalletIdentityRow(tp.id, tp.creatorWallet || tp.creatorPubkey, trackWallets)}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[11px] font-bold text-[#F16A2E] inline-flex items-center gap-1.5">
@@ -1082,16 +1283,24 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
   };
 
   const renderHuntCard = (hunt: ExploreGeoHunt) => {
-    const alreadyJoined = Boolean(walletPubkey && hunt.participants.includes(walletPubkey));
+    const participantWallets = hunt.participantWallets || hunt.participants || [];
+    const alreadyJoined = Boolean(
+      cleanViewerWallet &&
+        (hunt.creatorWallet === cleanViewerWallet || participantWallets.includes(cleanViewerWallet))
+    );
     const isJoining = joiningHuntId === hunt.id;
     const isDepleted = hunt.claimsRemaining <= 0;
+    const isPinned = Boolean(pinnedListingId && hunt.id === pinnedListingId);
 
     return (
       <div
         key={`hunt-${hunt.id}`}
-        className="actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all"
+        className={`actake-card p-5 sm:p-6 flex flex-col justify-between gap-4 hover:border-[#F16A2E]/65 hover:shadow-[0_14px_32px_rgba(241,106,46,0.08)] transition-all ${
+          isPinned ? 'ring-2 ring-[#F16A2E]/60 border-[#F16A2E]/60' : ''
+        }`}
       >
         <div className="space-y-3">
+          {renderWalletIdentityRow(hunt.id, hunt.creatorWallet, participantWallets)}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[11px] font-bold text-[#F16A2E] inline-flex items-center gap-1.5 max-w-full">
@@ -1103,7 +1312,8 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
               </h3>
             </div>
             <span className="px-2.5 py-1 rounded-full text-[10px] font-bold shrink-0 bg-[#FFF0E6] text-[#D95319]">
-              Live · {hunt.participants.length} {hunt.participants.length === 1 ? 'hunter' : 'hunters'}
+              Live · {participantWallets.length}{' '}
+              {participantWallets.length === 1 ? 'hunter' : 'hunters'}
             </span>
           </div>
 
@@ -1685,17 +1895,17 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
         </div>
       </div>
 
-      {/* Search + Token Filter + Unified Category Tabs (All Live First) */}
+      {/* Search + Wallet Scope + Token Filter + Unified Category Tabs (All Live First) */}
       <div className="space-y-3">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-md">
             <Search className="w-4 h-4 text-[#877F7A] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search stakes, track pools, AR hunts, landmarks..."
-              aria-label="Search public stakes, track pools, AR hunts, landmarks"
+              placeholder="Search stakes, track pools, AR hunts, or wallet..."
+              aria-label="Search public stakes, track pools, AR hunts, or creator wallet"
               className="w-full min-h-[44px] pl-11 pr-10 rounded-full bg-white border border-[#EFE2D9] text-sm text-[#111114] placeholder:text-[#9A938E] shadow-[0_4px_14px_rgba(24,20,18,0.04)] focus:outline-none focus:border-[#F16A2E]"
             />
             {searchQuery && (
@@ -1710,21 +1920,50 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
             )}
           </div>
 
-          <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)] self-start">
-            {(['all', 'USDC', 'SKR'] as const).map((tk) => (
-              <button
-                key={tk}
-                type="button"
-                onClick={() => setTokenFilter(tk)}
-                className={`min-h-[36px] px-3.5 py-1 rounded-full text-xs font-bold transition-colors whitespace-nowrap ${
-                  tokenFilter === tk
-                    ? 'bg-[#111114] text-white'
-                    : 'text-[#6B6663] hover:text-[#111114]'
-                }`}
-              >
-                {tk === 'all' ? 'All Tokens' : tk}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2 self-start">
+            <div
+              role="group"
+              aria-label="Filter by your wallet ownership"
+              className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)]"
+            >
+              {(
+                [
+                  { id: 'all', label: 'Everyone' },
+                  { id: 'created', label: 'Created' },
+                  { id: 'joined', label: 'Joined' },
+                ] as const
+              ).map((scopeOpt) => (
+                <button
+                  key={scopeOpt.id}
+                  type="button"
+                  onClick={() => setWalletScope(scopeOpt.id)}
+                  className={`min-h-[36px] px-3.5 py-1 rounded-full text-xs font-bold transition-colors whitespace-nowrap ${
+                    walletScope === scopeOpt.id
+                      ? 'bg-[#F16A2E] text-white'
+                      : 'text-[#6B6663] hover:text-[#111114]'
+                  }`}
+                >
+                  {scopeOpt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#EFE2D9] shadow-[0_4px_14px_rgba(24,20,18,0.04)]">
+              {(['all', 'USDC', 'SKR'] as const).map((tk) => (
+                <button
+                  key={tk}
+                  type="button"
+                  onClick={() => setTokenFilter(tk)}
+                  className={`min-h-[36px] px-3.5 py-1 rounded-full text-xs font-bold transition-colors whitespace-nowrap ${
+                    tokenFilter === tk
+                      ? 'bg-[#111114] text-white'
+                      : 'text-[#6B6663] hover:text-[#111114]'
+                  }`}
+                >
+                  {tk === 'all' ? 'All Tokens' : tk}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -1771,17 +2010,26 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
         ) : unifiedLiveItems.length === 0 ? (
           <EmptyState
             showMascot
-            title={q || tokenFilter !== 'all' ? 'No Matching Live Listings' : 'No Live Public Pools Yet'}
+            title={
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'No Matching Live Listings'
+                : 'No Live Public Pools Yet'
+            }
             description={
-              q || tokenFilter !== 'all'
-                ? 'No public stakes, track pools, or AR hunts match your current search or token filter.'
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'No public stakes, track pools, or AR hunts match your current search or filters.'
                 : 'Every listing here is real and verified on Solana Devnet. Publish the first Public Habit Stake, Track Pool, or AR GeoDrop Hunt so anyone can discover and join it.'
             }
-            ctaLabel={q || tokenFilter !== 'all' ? 'Reset Filters' : 'Create Public Pool'}
+            ctaLabel={
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'Reset Filters'
+                : 'Create Public Pool'
+            }
             onCta={() => {
-              if (q || tokenFilter !== 'all') {
+              if (q || tokenFilter !== 'all' || walletScope !== 'all') {
                 setSearchQuery('');
                 setTokenFilter('all');
+                setWalletScope('all');
               } else {
                 onOpenCreateCommunity();
               }
@@ -1794,7 +2042,7 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
                 <Sparkles className="w-4 h-4 text-[#F16A2E]" />
                 <span>Live Verified Community Listings ({unifiedLiveItems.length})</span>
               </h2>
-              <span className="text-xs text-[#6B6663]">On-chain validated · Newest first</span>
+              <span className="text-xs text-[#6B6663]">Wallet-bound · Newest first</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {unifiedLiveItems.map((item) => renderUnifiedCard(item))}
@@ -1809,15 +2057,20 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
             showMascot
             title="No Matching Habit Stakes"
             description={
-              q || tokenFilter !== 'all'
+              q || tokenFilter !== 'all' || walletScope !== 'all'
                 ? 'No public habit stakes match your filters.'
                 : 'Publish a Public Habit Stake and invite others to stake alongside you.'
             }
-            ctaLabel={q || tokenFilter !== 'all' ? 'Reset Filters' : 'Create Public Pool'}
+            ctaLabel={
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'Reset Filters'
+                : 'Create Public Pool'
+            }
             onCta={() => {
-              if (q || tokenFilter !== 'all') {
+              if (q || tokenFilter !== 'all' || walletScope !== 'all') {
                 setSearchQuery('');
                 setTokenFilter('all');
+                setWalletScope('all');
               } else {
                 onOpenCreateCommunity();
               }
@@ -1836,15 +2089,20 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
             showMascot
             title="No Matching Track Pools"
             description={
-              q || tokenFilter !== 'all'
+              q || tokenFilter !== 'all' || walletScope !== 'all'
                 ? 'No public Steps, Gym, or Study Track Pools match your filters.'
                 : 'Create a Public Track Pool from the Create tab to make it joinable here.'
             }
-            ctaLabel={q || tokenFilter !== 'all' ? 'Reset Filters' : 'Create Public Pool'}
+            ctaLabel={
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'Reset Filters'
+                : 'Create Public Pool'
+            }
             onCta={() => {
-              if (q || tokenFilter !== 'all') {
+              if (q || tokenFilter !== 'all' || walletScope !== 'all') {
                 setSearchQuery('');
                 setTokenFilter('all');
+                setWalletScope('all');
               } else {
                 onOpenCreateCommunity();
               }
@@ -1874,15 +2132,20 @@ export const SquadsView: React.FC<SquadsViewProps> = ({
             icon={<MapPin className="w-5 h-5" />}
             title="No Matching AR GeoDrops"
             description={
-              q || tokenFilter !== 'all'
+              q || tokenFilter !== 'all' || walletScope !== 'all'
                 ? 'No public AR hunts match your filters.'
                 : 'No public GeoDrops hunts are live right now. Drop the first AR chest on the Hunts tab.'
             }
-            ctaLabel={q || tokenFilter !== 'all' ? 'Reset Filters' : 'Open Hunts Directory'}
+            ctaLabel={
+              q || tokenFilter !== 'all' || walletScope !== 'all'
+                ? 'Reset Filters'
+                : 'Open Hunts Directory'
+            }
             onCta={() => {
-              if (q || tokenFilter !== 'all') {
+              if (q || tokenFilter !== 'all' || walletScope !== 'all') {
                 setSearchQuery('');
                 setTokenFilter('all');
+                setWalletScope('all');
               } else {
                 onOpenHunt?.('');
               }

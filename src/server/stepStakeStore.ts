@@ -341,6 +341,51 @@ export async function getStepStakePoolById(poolId: string): Promise<StepStakePoo
   return memoryStepStakePools.get(poolId) || null;
 }
 
+export async function findStepStakePoolByCreateTx(
+  createTxSignature: string,
+  creatorPubkey?: string
+): Promise<StepStakePool | null> {
+  seedStarterStepStakePools();
+  const cleanSig = createTxSignature.trim();
+  const cleanCreator = (creatorPubkey || '').trim();
+  if (!cleanSig) return null;
+
+  for (const pool of memoryStepStakePools.values()) {
+    if (
+      pool.createTxSignature === cleanSig &&
+      (!cleanCreator || pool.creatorPubkey === cleanCreator)
+    ) {
+      return pool;
+    }
+  }
+
+  const { client: sb, mode } = getStepStakeSupabase();
+  if (sb && mode !== 'memory') {
+    try {
+      let query = sb
+        .from('step_stake_pools')
+        .select('*')
+        .eq('create_tx_signature', cleanSig)
+        .limit(1);
+      if (cleanCreator) {
+        query = query.eq('creator_pubkey', cleanCreator);
+      }
+      const { data, error } = await query;
+      if (error) {
+        handleStepStakeSupabaseError(error, mode);
+      } else if (Array.isArray(data) && data.length > 0) {
+        const mapped = mapRowToStepStakePool(data[0] as SupabaseStepStakeRow);
+        memoryStepStakePools.set(mapped.id, mapped);
+        return mapped;
+      }
+    } catch (err) {
+      handleStepStakeSupabaseError(err, mode);
+    }
+  }
+
+  return null;
+}
+
 export async function createStepStakePoolRecord(
   input: CreateStepStakePoolInput & {
     creatorDisplayName?: string;
