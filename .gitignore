@@ -9,6 +9,9 @@ coverage/
 *.keystore
 *.jks
 keystore.properties
-webshell-android/
 *.apk
+actake-webshell/.gradle/
+actake-webshell/build/
+actake-webshell/app/build/
+actake-webshell/local.properties
 

@@ -29,6 +29,7 @@ on:
   push:
     paths:
       - "android-app/**"
+      - "actake-webshell/**"
       - "public/manifest.json"
       - ".github/workflows/build-android-apk.yml"
 
@@ -117,7 +118,7 @@ jobs:
           path: android-app/app/build/outputs/apk/release/*.apk
 
   build-webshell-apk:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_target == 'both' || inputs.build_target == 'webshell') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_target == 'both' || inputs.build_target == 'webshell' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -135,13 +136,9 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Validate Live Web Manifest
-        env:
-          APP_URL: ${{ vars.ACTAKE_API_BASE_URL || 'https://actake.vercel.app' }}
+      - name: Validate Repo Web Manifest
         run: |
-          MANIFEST_URL="${APP_URL%/}/manifest.json"
-          echo "Checking $MANIFEST_URL"
-          curl -fsSL "$MANIFEST_URL" | node -e "const m = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!m.name || !m.start_url || !Array.isArray(m.icons) || m.icons.length < 2) { throw new Error('Invalid manifest.json'); } console.log('Manifest OK:', m.name, m.start_url, m.icons.length, 'icons');"
+          node -e "const m = JSON.parse(require('fs').readFileSync('public/manifest.json','utf8')); if (!m.name || !m.start_url || !Array.isArray(m.icons) || m.icons.length < 2) { throw new Error('Invalid public/manifest.json'); } console.log('Manifest OK:', m.name, m.start_url, m.icons.length, 'icons');"
 
       - name: Decode Solana dApp Store Keystore for Webshell
         id: keystore
@@ -149,37 +146,37 @@ jobs:
           KEYSTORE_B64: ${{ secrets.SOLANA_MOBILE_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > actake-dapp-store.keystore
+            echo "$KEYSTORE_B64" | base64 -d > actake-webshell/android.keystore
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Initialize & Build Solana Mobile Webshell APK
+      - name: Build Signed Solana Mobile Webshell APK (actake-webshell)
         if: steps.keystore.outputs.signed == 'true'
         env:
           APP_URL: ${{ vars.ACTAKE_API_BASE_URL || 'https://actake.vercel.app' }}
           SOLANA_MOBILE_KEYSTORE_PASSWORD: ${{ secrets.SOLANA_MOBILE_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
           SOLANA_MOBILE_KEY_PASSWORD: ${{ secrets.SOLANA_MOBILE_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SOLANA_MOBILE_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'actake-dapp-store' }}
+          VERSION_CODE: ${{ inputs.version_code || vars.ACTAKE_VERSION_CODE || '1' }}
+          VERSION_NAME: ${{ inputs.version_name || vars.ACTAKE_VERSION_NAME || '1.0.0' }}
         run: |
-          npx --yes solana-mobile@latest doctor || true
-          npx --yes solana-mobile@latest webshell init \
-            --manifest "${APP_URL%/}/manifest.json" \
-            --dir webshell-android \
-            --keystore "$(pwd)/actake-dapp-store.keystore" \
-            --key-alias "${{ secrets.SOLANA_MOBILE_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'actake-dapp-store' }}" \
-            --version-code "${{ inputs.version_code || vars.ACTAKE_VERSION_CODE || '1' }}" \
-            --version-name "${{ inputs.version_name || vars.ACTAKE_VERSION_NAME || '1.0.0' }}" \
-            --non-interactive
-          npx --yes solana-mobile@latest webshell build --dir webshell-android
+          sed -i "s|^SOLANA_MOBILE_URL=.*|SOLANA_MOBILE_URL=${APP_URL%/}/|" actake-webshell/gradle.properties
+          sed -i "s|^SOLANA_MOBILE_VERSION_CODE=.*|SOLANA_MOBILE_VERSION_CODE=${VERSION_CODE}|" actake-webshell/gradle.properties
+          sed -i "s|^SOLANA_MOBILE_VERSION_NAME=.*|SOLANA_MOBILE_VERSION_NAME=${VERSION_NAME}|" actake-webshell/gradle.properties
+          npx --yes solana-mobile@latest webshell build actake-webshell \
+            --keystore-path "$(pwd)/actake-webshell/android.keystore" \
+            --keystore-alias "$KEY_ALIAS" \
+            --stacktrace
 
       - name: Verify Signed Webshell APK Certificate (apksigner)
         if: steps.keystore.outputs.signed == 'true'
         run: |
           APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
-          APK_FILE="$(find webshell-android -name '*release*.apk' | head -n 1)"
-          if [ -z "$APKSIGNER" ] || [ -z "$APK_FILE" ]; then
-            echo "Missing apksigner or built release APK" >&2
+          APK_FILE="actake-webshell/app/build/outputs/apk/release/app-release.apk"
+          if [ -z "$APKSIGNER" ] || [ ! -f "$APK_FILE" ]; then
+            echo "Missing apksigner or built release APK at $APK_FILE" >&2
             exit 1
           fi
           echo "Verifying $APK_FILE"
@@ -190,4 +187,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: actake-webshell-release-apk
-          path: webshell-android/**/*release*.apk
+          path: actake-webshell/app/build/outputs/apk/release/*.apk

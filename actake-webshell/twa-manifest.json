@@ -1,0 +1,14 @@
+{
+  "fallbackType": "webview",
+  "generatorApp": "solana-mobile",
+  "host": "actake.vercel.app",
+  "launcherName": "Actake",
+  "name": "Actake",
+  "packageId": "app.actake.webshell",
+  "startUrl": "/",
+  "signingKey": {
+    "alias": "actake-dapp-store",
+    "path": "android.keystore"
+  },
+  "webManifestUrl": "https://actake.vercel.app/manifest.json"
+}

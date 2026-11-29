@@ -34,22 +34,25 @@ Store `actake-dapp-store.keystore`, the keystore password, and key password secu
   npm run apk:doctor
   ```
 
-### Initialize & Build the Signed Webshell APK
-```bash
-# 1. Seed the Android WebView shell project from the live manifest
-npm run apk:webshell:init
+### Build the Signed Webshell APK (`actake-webshell/` Is Already Bootstrapped)
+The Android WebView shell project is already bootstrapped in [`actake-webshell/`](../actake-webshell/) with `https://actake.vercel.app`, package ID `app.actake.webshell`, and Actake's launcher icons imported from `/manifest.json`.
 
-# 2. Export keystore passwords (or pass them interactively)
+```bash
+# Place your dedicated dApp Store keystore at actake-webshell/android.keystore (git-ignored)
 export SOLANA_MOBILE_KEYSTORE_PASSWORD="your_keystore_password"
 export SOLANA_MOBILE_KEY_PASSWORD="your_key_password"
 
-# 3. Build the signed release APK
+# Build the signed release APK
 npm run apk:webshell:build
+# Or directly:
+npx solana-mobile@latest webshell build actake-webshell \
+  --keystore-path actake-webshell/android.keystore \
+  --keystore-alias actake-dapp-store
 ```
 
 ### Verify the Signed Webshell APK
 ```bash
-apksigner verify --print-certs webshell-android/app/build/outputs/apk/release/app-release.apk
+apksigner verify --print-certs actake-webshell/app/build/outputs/apk/release/app-release.apk
 ```
 
 ---

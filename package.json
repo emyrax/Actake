@@ -11,8 +11,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "apk:doctor": "npx solana-mobile@latest doctor",
-    "apk:webshell:init": "npx solana-mobile@latest webshell init --manifest https://actake.vercel.app/manifest.json --dir webshell-android",
-    "apk:webshell:build": "npx solana-mobile@latest webshell build --dir webshell-android",
+    "apk:webshell:init": "npx solana-mobile@latest webshell init actake-webshell --url https://actake.vercel.app --manifest https://actake.vercel.app/manifest.json --app-name Actake --application-id app.actake.webshell",
+    "apk:webshell:build": "npx solana-mobile@latest webshell build actake-webshell",
     "apk:verify": "apksigner verify --print-certs"
   },
   "dependencies": {

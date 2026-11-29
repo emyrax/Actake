@@ -23,19 +23,20 @@
   <a href="https://actake.vercel.app">
     <img src="https://img.shields.io/badge/Live%20Web%20App-actake.vercel.app-F16A2E?style=for-the-badge&logo=vercel&logoColor=white" alt="Live App" />
   </a>
-  <a href="https://solscan.io/account/ACTKescrow111111111111111111111111111111111?cluster=devnet">
+  <a href="https://solscan.io/account/8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1?cluster=devnet">
     <img src="https://img.shields.io/badge/Solscan-Escrow%20Program-14F195?style=for-the-badge&logo=solana&logoColor=0B0C10" alt="View Program on Solscan" />
   </a>
-  <a href="https://explorer.solana.com/address/ACTKescrow111111111111111111111111111111111?cluster=devnet">
+  <a href="https://explorer.solana.com/address/8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1?cluster=devnet">
     <img src="https://img.shields.io/badge/Solana%20Explorer-Devnet-9945FF?style=for-the-badge&logo=solana&logoColor=white" alt="Solana Explorer" />
   </a>
   <img src="https://img.shields.io/badge/Anchor-0.30.1-38BDF8?style=for-the-badge&logo=rust&logoColor=white" alt="Anchor 0.30.1" />
-  <img src="https://img.shields.io/badge/Solana%20Mobile-MWA%20%26%20SKR-111114?style=for-the-badge&logo=android&logoColor=3DDC84" alt="Solana Mobile MWA" />
+  <img src="https://img.shields.io/badge/Solana%20Mobile-Native%20%2B%20Webshell%20APK-111114?style=for-the-badge&logo=android&logoColor=3DDC84" alt="Solana Mobile APK" />
 </p>
 
 <p>
   <a href="#-dev3pack-hackathon-submission-checklist"><strong>Hackathon Checklist</strong></a> ·
-  <a href="#-native-android-apk-kotlin--jetpack-compose"><strong>Native Android APK</strong></a> ·
+  <a href="#-solana-mobile--android-apks-native--webshell"><strong>Solana Mobile APKs</strong></a> ·
+  <a href="#-solana-dapp-store-signing--publishing"><strong>dApp Store Publishing</strong></a> ·
   <a href="#-solana-smart-contract--solscan-verification"><strong>Smart Contract</strong></a> ·
   <a href="#-geodrops-ar-scavenger-hunts--brand-ar-3d-studio"><strong>GeoDrops AR</strong></a> ·
   <a href="#-quick-start--deployment"><strong>Quick Start</strong></a>
@@ -50,25 +51,31 @@
 | Requirement | Status | Reference in This Repository |
 | :--- | :---: | :--- |
 | **Project Name & Description** | ✅ Ready | **Actake** — Solana Mobile social accountability, AI-verified habit staking & real-world AR GeoDrops. |
-| **Functional Android APK** | ✅ Ready | Standalone native Kotlin + Jetpack Compose project in [`android-app/`](./android-app/) + CI workflow [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml). |
-| **Solana Mobile Stack & MWA** | ✅ Ready | Native `com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7` (`Blockchain.Solana.Devnet`) in [`android-app/`](./android-app/) + web MWA/Seeker Connect in [`src/solana/`](./src/solana/). |
-| **Mobile-First (No PWA Wrapper)** | ✅ Ready | 100% native Jetpack Compose UI, CameraX live capture, Android `AlarmManager` loud alarms, FusedLocationProvider GPS, hardware compass, and native osmdroid maps. |
+| **Native Android APK (Kotlin)** | ✅ Ready | Standalone native Kotlin + Jetpack Compose project in [`android-app/`](./android-app/) with dedicated `dappStore` signing config (`v1`/`v2`/`v3`, `arm64-v8a`). |
+| **Webshell Android APK** | ✅ Bootstrapped | Official `solana-mobile webshell` Android project bootstrapped in [`actake-webshell/`](./actake-webshell/) wrapping `https://actake.vercel.app` via [`public/manifest.json`](./public/manifest.json). |
+| **Solana Mobile Stack & MWA** | ✅ Ready | Native `com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7` in [`android-app/`](./android-app/) + `@solana-mobile/wallet-standard-mobile` `^0.7.1` (`>= 0.5.1` LNA-safe WebView shell bridge) in [`src/solana/`](./src/solana/). |
+| **Automated CI & Verification** | ✅ Ready | Dual-target GitHub Actions pipeline [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml) with automated `apksigner verify --print-certs`. |
 | **Meaningful Solana Interaction** | ✅ Ready | On-chain Devnet habit stake escrow transactions, Ed25519-attested live check-ins, and geofenced GeoDrop reward claims verifiable on Solscan. |
-| **Solana dApp Store Submission** | ✅ Guide Included | Signed `arm64-v8a` release pipeline + Publisher Portal (`publish.solanamobile.com`) guide in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md). |
-| **Contract Deployment Addresses** | ✅ Documented | See [Solana Smart Contract & Solscan Verification](#-solana-smart-contract--solscan-verification) below (Devnet). |
-| **Public GitHub Repo + Setup** | ✅ Ready | Full Android APK & Web setup instructions in [Quick Start](#-quick-start--deployment). |
+| **Solana dApp Store Submission** | ✅ Guide Included | Dedicated signing key rules, APK verification & Publisher Portal (`publish.solanamobile.com`) guide in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md). |
+| **Contract Deployment Address** | ✅ Deployed (Untouched) | `8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1` — see [Solana Smart Contract & Solscan Verification](#-solana-smart-contract--solscan-verification). |
+| **Public GitHub Repo + Setup** | ✅ Ready | Full Web, Native Android, and Webshell APK setup in [Quick Start](#-quick-start--deployment). |
 | **Demo Video (<3m) & Live Link** | ✅ Ready | Live Web Demo: [`https://actake.vercel.app`](https://actake.vercel.app) · 2:45 Demo Script: [`docs/DEMO_VIDEO_SCRIPT.md`](./docs/DEMO_VIDEO_SCRIPT.md). |
 
 ---
 
-## 📱 Native Android APK (Kotlin + Jetpack Compose)
+## 📱 Solana Mobile & Android APKs (Native + Webshell)
 
-Actake ships a dedicated, standalone native Android application in [`android-app/`](./android-app/) — completely separate from the web app, with **zero WebViews and zero PWA wrappers**:
+Actake supports **both** official Solana dApp Store Android packaging paths targeting `https://actake.vercel.app` (with **Solana Devnet primary** and **Mainnet-Beta ready**), connecting directly to the deployed Anchor escrow contract (`8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1`) with zero smart contract changes.
 
-- **Native MWA 2.0 (`SolanaMwaManager.kt`):** One-tap Devnet wallet sign-in and transaction signing with Solana Seeker Seed Vault, Solflare Mobile, Phantom, and Backpack, with encrypted session storage (`EncryptedSharedPreferences`).
-- **Habit Staking & Persistent Wake Alarms (`VaultScreen.kt`, `HabitAlarmScheduler.kt`):** Displays live Devnet SOL/USDC/SKR balances, lets users lock commitments via MWA, and schedules native Android `AlarmManager` wake alarms with looping alarm audio and haptics.
-- **Anti-Cheat Live CameraX Proof (`CameraProofScreen.kt`):** Generates a fresh randomized physical target, captures live camera frames directly via Android CameraX (no gallery upload), verifies through Actake's Gemini Vision & Ed25519 Oracle, silences the alarm, and signs the Devnet proof receipt.
-- **GeoDrops Map, GPS/Compass & AR Claim (`HuntsScreen.kt`, `LocationCompassManager.kt`):** Native OpenStreetMap geofences (`osmdroid`), strictly opt-in `FusedLocationProvider` high-accuracy GPS + magnetometer compass radar (plus Indoor Demo Mode for desk judging), and a native CameraX AR claim overlay.
+### Path A — Native Android APK (`android-app/`, Kotlin + Jetpack Compose)
+
+A standalone, ground-up native Android application in [`android-app/`](./android-app/) with zero WebViews:
+
+- **Native MWA 2.0 (`SolanaMwaManager.kt`):** One-tap wallet sign-in and transaction signing with Solana Seeker Seed Vault, Solflare Mobile, Phantom, and Backpack (`Devnet` primary via `ACTAKE_SOLANA_CLUSTER`, `Mainnet-Beta` ready), backed by `EncryptedSharedPreferences`.
+- **Habit Staking & Non-Mutable Wake Alarms (`VaultScreen.kt`, `HabitAlarmScheduler.kt`):** Live Devnet SOL/USDC/SKR balances, MWA stake locking, and native Android `AlarmManager` wake alarms with looping audio and tactile haptics.
+- **Anti-Cheat Live CameraX Proof (`CameraProofScreen.kt`):** Randomized live physical verification captured directly via CameraX (no gallery upload), attested by Actake's Gemini Vision & Ed25519 Oracle.
+- **GeoDrops Map, GPS/Compass & AR Claim (`HuntsScreen.kt`, `LocationCompassManager.kt`):** Native `osmdroid` geofences, strictly opt-in `FusedLocationProvider` GPS + magnetometer compass radar (plus Indoor Demo Mode), and a CameraX AR claim overlay.
+- **Dedicated `dappStore` Release Signing:** `android-app/app/build.gradle.kts` configures a dedicated `dappStore` signing config (`enableV1Signing`, `enableV2Signing`, `enableV3Signing`, `arm64-v8a`), supports `SOLANA_MOBILE_KEYSTORE_*` and `ANDROID_KEYSTORE_*` env vars, and reads configurable `ACTAKE_VERSION_CODE` / `ACTAKE_VERSION_NAME`.
 
 ```bash
 # Build Debug APK locally (requires Android SDK 35 + JDK 17 + Gradle 8.10.2)
@@ -77,11 +84,58 @@ gradle assembleDebug
 
 # Build Signed arm64-v8a Release APK for Solana dApp Store
 cp keystore.properties.example keystore.properties
-# Fill in your release keystore credentials & deployed Devnet Program ID
+# Fill in your dedicated dApp Store keystore credentials (never commit keystores!)
 gradle assembleRelease
+
+# Verify APK signature certificate
+apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
 ```
 
-> Full release signing, GitHub Actions automated APK build, and `publish.solanamobile.com` submission steps are in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md).
+### Path B — Solana Mobile Webshell APK (`actake-webshell/`, `solana-mobile webshell`)
+
+Actake also ships a **bootstrapped Android WebView shell project** in [`actake-webshell/`](./actake-webshell/) generated with the official `solana-mobile webshell` CLI wrapping `https://actake.vercel.app`:
+
+- **Why WebView Shell Instead of TWA/Bubblewrap:** Chrome's Local Network Access (LNA) restrictions break Mobile Wallet Adapter connections inside TWA/Bubblewrap wrappers. The Solana Mobile WebView shell handles wallet intents natively without needing Digital Asset Links.
+- **LNA-Safe MWA Integration (`v0.7.1`):** Uses `@solana-mobile/wallet-standard-mobile` `^0.7.1` (exceeding the required `v0.5.1+`), root-relative icon URI `/pwa-192x192.png`, default authorization caching, multi-cluster registration (`solana:devnet` primary + `solana:mainnet` ready), and native Android WebView shell detection in [`src/solana/registerMwa.ts`](./src/solana/registerMwa.ts) and [`src/solana/walletManager.ts`](./src/solana/walletManager.ts).
+- **Spec-Compliant Web Manifest:** [`public/manifest.json`](./public/manifest.json) (also aliased at `/manifest.webmanifest`) is served cleanly as `application/manifest+json` across Express, Vite, and Vercel rewrites (`vercel.json`) with 192×192, 512×512, and maskable PNG launcher icons already baked into [`actake-webshell/`](./actake-webshell/).
+
+```bash
+# Check local JDK 17+ & Android SDK prerequisites
+npm run apk:doctor
+
+# (Optional) Re-initialize webshell from live manifest
+npx solana-mobile@latest webshell init actake-webshell --url https://actake.vercel.app
+
+# Build signed Webshell release APK (place dedicated keystore at actake-webshell/android.keystore)
+export SOLANA_MOBILE_KEYSTORE_PASSWORD="your_keystore_password"
+export SOLANA_MOBILE_KEY_PASSWORD="your_key_password"
+npm run apk:webshell:build
+
+# Verify APK signature certificate
+apksigner verify --print-certs actake-webshell/app/build/outputs/apk/release/app-release.apk
+```
+
+---
+
+## 🏪 Solana dApp Store Signing & Publishing
+
+> **Important Signing Rule:** If Actake is also published on Google Play, you **must** generate and use a **separate signing key** for the Solana dApp Store. Never commit `.keystore`, `.jks`, or `keystore.properties` files to Git (all are git-ignored).
+
+1. **Generate a Dedicated Solana dApp Store Keystore (One-Time):**
+   ```bash
+   keytool -genkey -v -keystore actake-dapp-store.keystore \
+     -alias actake-dapp-store \
+     -keyalg RSA \
+     -keysize 2048 \
+     -validity 10000
+   ```
+2. **Build & Auto-Verify via GitHub Actions (No Local Android Studio Required):**
+   - Base64-encode your keystore (`base64 -w 0 actake-dapp-store.keystore`) and add repository Secrets: `SOLANA_MOBILE_KEYSTORE_BASE64`, `SOLANA_MOBILE_KEYSTORE_PASSWORD`, `SOLANA_MOBILE_KEY_ALIAS`, and `SOLANA_MOBILE_KEY_PASSWORD`.
+   - Open **Actions → Build Actake Solana dApp Store APKs → Run workflow**, select `both`, `native`, or `webshell` plus cluster (`devnet` or `mainnet-beta`) and version numbers.
+   - CI builds the signed release APK(s), automatically runs `apksigner verify --print-certs`, and uploads the verified release artifacts.
+3. **Submit to Solana dApp Store (`publish.solanamobile.com`):**
+   - Sign in at [https://publish.solanamobile.com](https://publish.solanamobile.com) with your publisher wallet, complete KYC/KYB verification, mint your App NFT, and upload the verified `app-release.apk` under **Releases → New Release** (or submit via `@solana-mobile/dapp-store-cli` using your Portal API key and publisher keypair).
+   - Full step-by-step instructions live in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md).
 
 ---
 
@@ -168,13 +222,13 @@ Actake's on-chain escrow logic lives in [`programs/actake_escrow/programs/actake
 
 | Component | On-Chain Address / Program ID | Inspect on Solscan | Inspect on Solana Explorer |
 | :--- | :--- | :---: | :---: |
-| **Actake Escrow Contract (`actake_escrow`)** | `ACTKescrow111111111111111111111111111111111` | [![View on Solscan](https://img.shields.io/badge/Solscan-Inspect%20Program-14F195?style=flat-square&logo=solana&logoColor=0B0C10)](https://solscan.io/account/ACTKescrow111111111111111111111111111111111?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/ACTKescrow111111111111111111111111111111111?cluster=devnet) |
+| **Actake Escrow Contract (`actake_escrow`)** | `8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1` | [![View on Solscan](https://img.shields.io/badge/Solscan-Inspect%20Program-14F195?style=flat-square&logo=solana&logoColor=0B0C10)](https://solscan.io/account/8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1?cluster=devnet) |
 | **Native Ed25519 Signature Verify Program** | `Ed25519SigVerify111111111111111111111111111` | [![View on Solscan](https://img.shields.io/badge/Solscan-Ed25519%20Program-14F195?style=flat-square&logo=solana&logoColor=0B0C10)](https://solscan.io/account/Ed25519SigVerify111111111111111111111111111?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/Ed25519SigVerify111111111111111111111111111?cluster=devnet) |
 | **Solana Memo Program v2** *(Receipts)* | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | [![View on Solscan](https://img.shields.io/badge/Solscan-Memo%20v2-14F195?style=flat-square&logo=solana&logoColor=0B0C10)](https://solscan.io/account/MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr?cluster=devnet) |
 | **Devnet USDC Mint** *(SPL Token)* | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` | [![View on Solscan](https://img.shields.io/badge/Solscan-USDC%20Mint-2775CA?style=flat-square&logo=solana&logoColor=white)](https://solscan.io/token/4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU?cluster=devnet) |
 | **Seeker SKR Mint** *(Token-2022)* | `SKR1111111111111111111111111111111111111111` | [![View on Solscan](https://img.shields.io/badge/Solscan-SKR%20Mint-F16A2E?style=flat-square&logo=solana&logoColor=white)](https://solscan.io/token/SKR1111111111111111111111111111111111111111?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/SKR1111111111111111111111111111111111111111?cluster=devnet) |
 
-> **💡 Custom Deployment Address:** Both the web app (`VITE_ACTAKE_ESCROW_PROGRAM_ID`) and the native Android app (`ACTAKE_ESCROW_PROGRAM_ID` in `android-app/keystore.properties` or GitHub Actions variables) support binding directly to your custom deployed Solana Devnet Anchor Program ID without modifying smart contract source code. Replace the default ID in the table above with your `anchor deploy --provider.cluster devnet` Program ID before final submission. See [`programs/actake_escrow/DEPLOY_DEVNET.md`](./programs/actake_escrow/DEPLOY_DEVNET.md).
+> **💡 Deployed Program & Mainnet Readiness:** Both the web app (`VITE_ACTAKE_ESCROW_PROGRAM_ID`, `VITE_SOLANA_CLUSTER`) and the native Android app (`ACTAKE_ESCROW_PROGRAM_ID`, `ACTAKE_SOLANA_CLUSTER` in `android-app/keystore.properties` or GitHub Actions variables) default to the live Devnet program `8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1` and can promote to Mainnet-Beta cleanly without modifying smart contract source code. See [`programs/actake_escrow/DEPLOY_DEVNET.md`](./programs/actake_escrow/DEPLOY_DEVNET.md).
 
 ### Smart Contract Instructions (`actake_escrow`)
 
@@ -330,8 +384,14 @@ sequenceDiagram
   - **Pollar Account** (Email, Google, Passkey + Fiat RAMP), **Solana Mobile Wallet Adapter (MWA) & Seeker Connect**, **Wallet Standard Extensions** (Phantom, Solflare, Backpack), and an instant **Browser Devnet Vault**.
 - **💳 Live Today Vault & On-Chain Escrow/Treasury Monitors**
   - Real-time USDC/SOL balance toggle with 24h SOL fluctuation, collapsible Quick Actions, and live Escrow & Treasury wallet balance cards with Solscan links in Settings.
-- **⏰ Non-Dismissible Alarms, Squads & Solana Blinks**
-  - Persistent Web Audio alarms, randomized Gemini Vision live camera verification, Squad accountability pools, and shareable Solana Actions / Blinks (`/actions.json`).
+- **⏰ Non-Mutable Active Alarms & Tactile Haptic Feedback**
+  - Persistent Web Audio & Android `AlarmManager` wake alarms cannot be muted while actively ringing until live Gemini Vision camera verification succeeds, paired with tactile **haptic vibration feedback** on live proof completion and on-chain payout claims.
+- **📊 Streamlined Today Deadline Rail & Stats Navigation**
+  - Replaced the legacy Community tab with direct **Stats** routing and added a **horizontal scrolling X-axis overlay** on Today that surfaces all personal and joined habit stakes and track pools ranked by nearest deadline first.
+- **🪪 Wallet-Bound Explore & Hunts Directory**
+  - Every published Hunt, Habit Pool, and Track Pool is bound to its canonical `creatorWallet` and `participantWallets`, featuring **Creator wallet tags**, **`All` / `Created` / `Joined` filters**, newly published cards pinned at the top (`Just Published`), and extended Solana Devnet confirmation auto-retry polling with idempotent transaction deduplication.
+- **📱 Dual Solana Mobile APK Distribution**
+  - Ships both a native Kotlin + Jetpack Compose app ([`android-app/`](./android-app/)) and a bootstrapped `solana-mobile webshell` Android shell ([`actake-webshell/`](./actake-webshell/)) backed by `/manifest.json`, LNA-safe MWA (`@solana-mobile/wallet-standard-mobile` `v0.7.1`), dedicated `dappStore` signing, and CI `apksigner` verification.
 
 ---
 
@@ -387,8 +447,10 @@ npm run build    # Production bundle
 
 | Method | Endpoint | Description |
 | :---: | :--- | :--- |
+| `GET` | `/manifest.json` & `/manifest.webmanifest` | Web app manifest served as `application/manifest+json` for `solana-mobile webshell` and PWA installability. |
 | `GET` | `/api/health` | Server health check & oracle public key status. |
-| `GET / POST` | `/api/hunts` | Lists public GeoDrops hunts or publishes a new funded geofenced hunt (with optional Brand AR 3D asset). |
+| `GET` | `/api/explore/public` | Live public Explore catalog (Habit Pools, Track Pools, Hunts) with `Cache-Control: no-store` and `?wallet=&scope=all\|created\|joined` filtering. |
+| `GET / POST` | `/api/hunts` | Lists public GeoDrops hunts (`?wallet=&scope=all\|created\|joined`) or publishes a new funded geofenced hunt with idempotent funding-tx lookup and optional Brand AR 3D asset. |
 | `POST` | `/api/hunts/:id/join` | Registers a hunter wallet into a public GeoDrop hunt. |
 | `POST` | `/api/hunts/:id/verify-claim` | Verifies Haversine / polygon geofence proximity + GPS accuracy (`<= 25m`) and returns an Ed25519 Oracle-attested claim transaction. |
 | `POST` | `/api/hunts/:id/confirm-claim` | Records a confirmed Devnet unlock receipt and updates remaining drops. |
@@ -402,7 +464,7 @@ npm run build    # Production bundle
 | `GET` | `/api/solana/price` | Live SOL/USD spot price & 24h percentage fluctuation. |
 | `GET` | `/api/solana/tx/:signature` | Real-time Solana Devnet confirmation status, slot, fee breakdown & explorer links. |
 | `POST` | `/api/solana/rpc` & `/api/solana/send-tx` | Server-side CORS-free Solana Devnet JSON-RPC proxy and transaction broadcaster. |
-| `GET / POST` | `/api/pools` | Lists or creates personal & squad accountability pools. |
+| `GET / POST` | `/api/pools` | Lists or creates personal & squad accountability pools with idempotent join-tx deduplication. |
 | `GET` | `/api/treasury/summary` | Returns configured escrow/treasury wallets, live Devnet USDC/SOL balances, and fee summary. |
 
 ---
@@ -411,20 +473,25 @@ npm run build    # Production bundle
 
 ```text
 actake/
+├── android-app/                   # Standalone Native Android APK (Kotlin + Jetpack Compose + MWA 2.0 + dappStore signing)
+├── actake-webshell/               # Bootstrapped Solana Mobile WebView Shell APK (solana-mobile webshell → actake.vercel.app)
 ├── programs/actake_escrow/        # Anchor 0.30.1 Rust smart contract + Devnet deploy guide (untouched)
+├── public/                        # manifest.json + 192x192, 512x512 & maskable PNG PWA/Webshell icons
+├── docs/                          # SOLANA_DAPP_STORE_AND_APK_GUIDE.md & DEMO_VIDEO_SCRIPT.md
+├── .github/workflows/             # build-android-apk.yml (Native + Webshell APK CI with apksigner verification)
 ├── src/
 │   ├── components/
-│   │   ├── hunts/                 # Full-screen ARHuntViewport, GeofenceMap, ChestModel, BrandArStudio,
-│   │   │                          # BrandArStudio, ChestModel (Three.js PBR/GLB), CreateHuntModal, HuntList
+│   │   ├── hunts/                 # Full-screen ARHuntViewport, GeofenceMap, ChestModel, BrandArStudio, CreateHuntModal, HuntList
 │   │   ├── landing/               # Public ActakeLandingPage, HeroSection, Navbar & Brand AR Showcase
-│   │   └── ...                    # HomeView, MissionsView, SquadsView, HistoryView, SettingsView
+│   │   └── ...                    # HomeView (deadline X-axis rail), MissionsView, SquadsView, HistoryView, SettingsView
+│   ├── features/                  # Accountability Track Pools & CreatePoolModal
 │   ├── hooks/hunts/               # Opt-in isSensorActive hooks: useHighAccuracyGPS, useCompassHeading, useARSession
-│   ├── server/                    # geoDropsStore.ts, supabaseStore.ts
+│   ├── server/                    # geoDropsStore.ts, supabaseStore.ts, stepStakeStore.ts, solanaOnChain.ts
 │   ├── solana/                    # actakeEscrow.ts, walletManager.ts, pollarBridge.ts, registerMwa.ts
 │   ├── types/                     # actake.ts, geodrops.ts
 │   └── assets/images/             # Editorial consistency, GeoDrops AR & Brand 3D Studio visuals
 ├── supabase/                      # PostgreSQL schema (pools, participants, check-ins, geo_hunts)
-├── server.ts                      # Express API, Gemini Vision/3D/Voice Oracle, GeoDrops & Solana RPC proxy
+├── server.ts                      # Express API, /manifest.json, Gemini Vision/3D/Voice Oracle, GeoDrops & Solana RPC proxy
 └── api/                           # Vercel serverless API entrypoint
 ```
 
@@ -434,6 +501,6 @@ actake/
   <br />
   <strong>Built on Solana Mobile, Anchor, Three.js &amp; Gemini AI</strong>
   <br />
-  <a href="https://solscan.io/account/ACTKescrow111111111111111111111111111111111?cluster=devnet">Inspect Actake Escrow Program on Solscan ↗</a>
+  <a href="https://solscan.io/account/8uRrtkB96cVD7oWctT7AgHAfUR2sT2xRb8bm5Y5Avdz1?cluster=devnet">Inspect Actake Escrow Program on Solscan ↗</a>
   <br /><br />
 </div>
