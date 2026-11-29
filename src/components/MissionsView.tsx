@@ -66,6 +66,7 @@ interface MissionsViewProps {
   onClearPreset?: () => void;
   onClearInitialVisibility?: () => void;
   onClearTrackPoolNavigation?: () => void;
+  onPublicPoolCreated?: () => void;
   onAddCustomCategory: (cat: HabitCategory) => void;
   onOpenPollarFund: () => void;
   onSignInPollar: () => void;
@@ -183,6 +184,7 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
   onClearPreset,
   onClearInitialVisibility,
   onClearTrackPoolNavigation,
+  onPublicPoolCreated,
   onAddCustomCategory,
   onOpenPollarFund,
   onSignInPollar,
@@ -224,7 +226,9 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
   const [customError, setCustomError] = useState<string | null>(null);
   const [stakeError, setStakeError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [createMode, setCreateMode] = useState<'solo' | 'track-pools'>('solo');
+  const [createMode, setCreateMode] = useState<'solo' | 'track-pools'>(() =>
+    initialCreateMode === 'track-pools' || initialTrackPoolId ? 'track-pools' : 'solo'
+  );
 
   const applyQuickPreset = (preset: QuickStakePreset) => {
     const matchedCat =
@@ -497,6 +501,7 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
           treasuryWallet={treasuryConfig?.treasuryWallet || null}
           initialPoolId={initialTrackPoolId || null}
           onClearInitialSelection={onClearTrackPoolNavigation}
+          onPublicPoolCreated={onPublicPoolCreated}
         />
       ) : (
       <>

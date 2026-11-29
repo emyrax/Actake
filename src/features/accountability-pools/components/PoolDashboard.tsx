@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { WalletSession } from '../../../types/actake';
 import { calculateDailyPayoutBreakdown } from '../../../utils/stakePayouts';
+import { triggerHaptic } from '../../../utils/haptics';
 import {
   ACCOUNTABILITY_TRACKS,
   type StepStakeDailyClaimReceipt,
@@ -57,6 +58,16 @@ import {
   startStudyFocusSession,
   type StudyTrackerState,
 } from '../trackers/studyTracker';
+import { useActakePollar } from '../../../context/ActakePollarProvider';
+import {
+  buildDevnetSolscanTxUrl,
+  CONFIGURED_CLIENT_ESCROW_WALLET,
+  fetchDevnetTelemetry,
+  fetchLiveSolPrice,
+  resolveDirectTransferPlan,
+  resolveStakeDepositDestination,
+} from '../../../solana/actakeEscrow';
+import { buildPollarDirectPaymentParams } from '../../../solana/pollarBridge';
 
 interface PoolDashboardProps {
   pool: StepStakePool;
@@ -97,6 +108,7 @@ export const PoolDashboard: React.FC<PoolDashboardProps> = ({
   onPoolUpdated,
   onTxConfirmed,
 }) => {
+  const pollar = useActakePollar();
   const trackMeta = ACCOUNTABILITY_TRACKS[pool.category];
   const [midnightCountdownSec, setMidnightCountdownSec] = useState<number>(() =>
     getSecondsUntilLocalMidnight()
@@ -243,30 +255,138 @@ export const PoolDashboard: React.FC<PoolDashboardProps> = ({
         });
       }
 
-      const txRes = await executeJoinPoolAndStakeTx({
-        wallet,
-        poolId: pool.id,
-        creatorPubkey: pool.creatorPubkey,
-        poolNumericId: pool.poolNumericId,
-        tokenSymbol: pool.tokenSymbol,
-        stakeAmount: pool.stakeAmount,
-        escrowWallet,
-        sessionDelegatePubkey: delegatePubkey,
-      });
+      const usePollarCustodial =
+        wallet.connectionKind === 'pollar' && wallet.pollarCustody !== 'external';
+      const paidVia: 'pollar' | 'solana-tx' = usePollarCustodial ? 'pollar' : 'solana-tx';
 
-      const resp = await fetch(`/api/step-stake/pools/${encodeURIComponent(pool.id)}/join`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          walletPubkey: wallet.publicKey,
-          displayName: wallet.username ? `@${wallet.username}` : wallet.walletName || undefined,
-          stakeTxSignature: txRes.signature,
+      let txRes: { signature: string; solscanUrl: string };
+      if (usePollarCustodial) {
+        if (!pollar.configured) {
+          throw new Error('Pollar API key is not configured for this deployment.');
+        }
+        if (!pollar.isAuthenticated) {
+          pollar.openLoginModal();
+          throw new Error('Complete the Pollar sign-in prompt and try joining again.');
+        }
+        const depositTarget = resolveStakeDepositDestination({
+          poolPda: pool.vaultPda || pool.poolPda,
+          runtimeEscrowWallet: escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET,
+        });
+        if (!depositTarget.safeForRealTokens) {
+          throw new Error(
+            'Set ACTAKE_ESCROW_WALLET (public Solana address) before joining a Track Pool.'
+          );
+        }
+        let usdcBalance = pollar.solanaBalances.usdc;
+        let solBalance = pollar.solanaBalances.sol;
+        let solPriceUsd: number | null = null;
+        try {
+          const live = await fetchDevnetTelemetry(wallet.publicKey);
+          if (usdcBalance === null) usdcBalance = live.usdcBalance;
+          if (solBalance === null) solBalance = live.solBalance;
+          solPriceUsd = live.solPriceUsd;
+        } catch {
+          const quote = await fetchLiveSolPrice();
+          solPriceUsd = quote.solPriceUsd;
+        }
+        const plan = resolveDirectTransferPlan({
+          token: pool.tokenSymbol,
+          usdAmount: pool.stakeAmount,
+          destination: depositTarget.destination,
+          usdcBalance,
+          solBalance,
+          solPriceUsd,
+          skipBalanceCheck: !pollar.solanaBalances.loaded && solBalance === null,
+        });
+        let outcome = await pollar.sendPayment(
+          buildPollarDirectPaymentParams({
+            destination: plan.destination,
+            asset: plan.asset,
+            baseUnits: plan.baseUnits,
+            lamports: plan.lamports,
+            mint: plan.mint,
+          })
+        );
+        if (outcome.status === 'error' && plan.asset === 'USDC') {
+          const solFallbackPlan = resolveDirectTransferPlan({
+            token: 'SKR',
+            usdAmount: pool.stakeAmount,
+            destination: depositTarget.destination,
+            usdcBalance: 0,
+            solBalance,
+            solPriceUsd,
+            skipBalanceCheck: true,
+          });
+          const retryOutcome = await pollar.sendPayment(
+            buildPollarDirectPaymentParams({
+              destination: solFallbackPlan.destination,
+              asset: solFallbackPlan.asset,
+              baseUnits: solFallbackPlan.baseUnits,
+              lamports: solFallbackPlan.lamports,
+              mint: solFallbackPlan.mint,
+            })
+          );
+          if (retryOutcome.status !== 'error') {
+            outcome = retryOutcome;
+          }
+        }
+        if (outcome.status !== 'success' && outcome.status !== 'pending') {
+          throw new Error(
+            outcome.status === 'error'
+              ? outcome.message || 'Pollar stake transfer failed.'
+              : 'Pollar stake transfer was not confirmed on Devnet.'
+          );
+        }
+        void pollar.refreshWalletBalance();
+        txRes = {
+          signature: outcome.hash,
+          solscanUrl: buildDevnetSolscanTxUrl(outcome.hash),
+        };
+      } else {
+        txRes = await executeJoinPoolAndStakeTx({
+          wallet,
+          poolId: pool.id,
+          creatorPubkey: pool.creatorPubkey,
+          poolNumericId: pool.poolNumericId,
+          tokenSymbol: pool.tokenSymbol,
+          stakeAmount: pool.stakeAmount,
+          escrowWallet,
           sessionDelegatePubkey: delegatePubkey,
-        }),
-      });
-      const data = (await resp.json()) as { pool?: StepStakePool; error?: string };
-      if (!resp.ok || !data.pool) {
-        throw new Error(data.error || 'Failed to sync join state.');
+        });
+      }
+
+      let joinedPool: StepStakePool | null = null;
+      let lastError = 'Failed to sync join state.';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const resp = await fetch(`/api/step-stake/pools/${encodeURIComponent(pool.id)}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            walletPubkey: wallet.publicKey,
+            displayName: wallet.username ? `@${wallet.username}` : wallet.walletName || undefined,
+            stakeTxSignature: txRes.signature,
+            paidVia,
+            sessionDelegatePubkey: delegatePubkey,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          pool?: StepStakePool;
+          error?: string;
+        };
+        if (resp.ok && data.pool) {
+          joinedPool = data.pool;
+          break;
+        }
+        lastError = data.error || lastError;
+        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        break;
+      }
+
+      if (!joinedPool) {
+        throw new Error(lastError);
       }
 
       if (pool.category === 0 && nativeStepsAvailable) {
@@ -278,9 +398,9 @@ export const PoolDashboard: React.FC<PoolDashboardProps> = ({
         });
       }
 
-      onPoolUpdated(data.pool);
+      onPoolUpdated(joinedPool);
       onTxConfirmed({
-        title: `Staked $${pool.stakeAmount} ${pool.tokenSymbol} into ${pool.title}`,
+        title: `Staked $${pool.stakeAmount} ${pool.tokenSymbol} into ${pool.title} (${joinedPool.totalParticipants} joined)`,
         signature: txRes.signature,
         solscanUrl: txRes.solscanUrl,
       });
@@ -551,6 +671,7 @@ export const PoolDashboard: React.FC<PoolDashboardProps> = ({
         throw new Error(data.error || 'Unable to finalize claim.');
       }
       onPoolUpdated(data.pool);
+      triggerHaptic('payout_claimed');
       const payoutSig = data.payoutTxSignature || data.claimReceipt?.payoutTxSignature || null;
       const payoutUrl = data.payoutSolscanUrl || data.claimReceipt?.payoutSolscanUrl || null;
       const payoutDetail =

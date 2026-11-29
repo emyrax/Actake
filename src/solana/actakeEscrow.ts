@@ -466,6 +466,14 @@ export function buildHuntUrl(huntId?: string): string {
 }
 
 /**
+ * Builds the direct shareable Actake app URL for any Public Track Pool (/?trackPool=:poolId).
+ */
+export function buildTrackPoolUrl(poolId: string): string {
+  const baseOrigin = resolveCanonicalAppOrigin();
+  return `${baseOrigin}/?trackPool=${encodeURIComponent(poolId.trim())}`;
+}
+
+/**
  * Builds a canonical Actake pool URL (with optional Solana Actions / Blinks endpoint support).
  */
 export function buildSquadBlinkUrl(params: {

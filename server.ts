@@ -23,9 +23,11 @@ import {
   getPoolById,
   getSquadFeedAndLeaderboard,
   getTreasurySummary,
+  isStarterPoolId,
   isSupabaseActive,
   joinPoolRecord,
   listPools,
+  listPoolsForMember,
   reactToCheckin,
   recordPersonalSlash,
   recordPoolSettlement,
@@ -36,6 +38,7 @@ import {
   createGeoHunt,
   getGeoDropGlbAsset,
   getGeoHuntById,
+  isStarterGeoHuntId,
   joinGeoHunt,
   listGeoHuntClaims,
   listPublicGeoHunts,
@@ -57,6 +60,7 @@ import {
   computeStepStakeClaimQuote,
   createStepStakePoolRecord,
   getStepStakePoolById,
+  isStarterStepStakeId,
   joinStepStakePoolRecord,
   listStepStakePools,
   markStepStakeQuitterSlashed,
@@ -1357,12 +1361,69 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.get('/api/explore/public', async (_req, res) => {
+    try {
+      const [publicHabitPools, publicTrackPools, huntsResult, liveActivity] = await Promise.all([
+        listPools(1),
+        listStepStakePools({ visibility: 'community' }),
+        listPublicGeoHunts(),
+        getLiveGlobalActivity(),
+      ]);
+
+      const habitPools = publicHabitPools
+        .filter((p) => p.poolType === 1 && !isStarterPoolId(p.id))
+        .map((p) => ({
+          ...p,
+          isStarter: false,
+        }));
+
+      const trackPools = publicTrackPools
+        .filter((p) => p.visibility === 'community' && !isStarterStepStakeId(p.id))
+        .map((p) => ({
+          ...p,
+          isStarter: false,
+        }));
+
+      const hunts = huntsResult.hunts
+        .filter((h) => h.isPublic && !isStarterGeoHuntId(h.id))
+        .map((h) => ({
+          ...h,
+          isStarter: false,
+        }));
+
+      const liveFeed = liveActivity.recentCheckins.filter((c) => !isStarterPoolId(c.poolId));
+
+      res.json({
+        syncedAt: new Date().toISOString(),
+        storageMode: isSupabaseActive() || huntsResult.storageMode === 'supabase' ? 'supabase' : 'memory',
+        supabaseClientMode: getSupabaseModeSummary().activeMode,
+        counts: {
+          habitPools: habitPools.length,
+          trackPools: trackPools.length,
+          hunts: hunts.length,
+          totalLive: habitPools.length + trackPools.length + hunts.length,
+          userCreated: habitPools.length + trackPools.length + hunts.length,
+        },
+        habitPools,
+        trackPools,
+        hunts,
+        liveFeed,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to load public Explore catalog.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.get('/api/pools', async (req, res) => {
     try {
+      const memberParam = typeof req.query.member === 'string' ? req.query.member.trim() : '';
       const typeParam = req.query.type;
       const poolType =
         typeParam !== undefined && typeParam !== '' ? Number(typeParam) : undefined;
-      const pools = await listPools(poolType);
+      const pools = memberParam
+        ? await listPoolsForMember(memberParam)
+        : (await listPools(poolType)).filter((p) => !isStarterPoolId(p.id));
       res.json({
         pools,
         storageMode: isSupabaseActive() ? 'supabase' : 'memory',
@@ -1419,6 +1480,7 @@ export function createApiApp(): express.Express {
       const verifiedTx = await verifySolanaTransactionOnChain({
         signature: rawJoinSig,
         allowedSigners: [cleanCreator],
+        allowAccountParticipant: req.body?.paidVia === 'pollar',
         actionLabel: 'Pool stake transaction',
       });
       assertAndConsumeTxSignature(verifiedTx.signature, `habit:create:${cleanCreator}:${safeId || cleanTitle}`);
@@ -1511,6 +1573,7 @@ export function createApiApp(): express.Express {
       const verifiedTx = await verifySolanaTransactionOnChain({
         signature: rawJoinSig,
         allowedSigners: [userPubkey],
+        allowAccountParticipant: req.body?.paidVia === 'pollar',
         actionLabel: 'Pool join stake transaction',
       });
       assertAndConsumeTxSignature(verifiedTx.signature, `habit:join:${poolId}:${userPubkey}`);
@@ -1525,7 +1588,11 @@ export function createApiApp(): express.Express {
         res.status(404).json({ error: 'Pool not found.' });
         return;
       }
-      res.json({ ...joined, txVerification: verifiedTx });
+      res.json({
+        ...joined,
+        participantCount: joined.pool.participantCount,
+        txVerification: verifiedTx,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to join pool.';
       const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(msg) ? 400 : 500;
@@ -3266,7 +3333,10 @@ Return ONLY valid JSON matching the schema.`,
   app.get('/api/hunts', async (_req, res) => {
     try {
       const result = await listPublicGeoHunts();
-      res.json(result);
+      res.json({
+        ...result,
+        hunts: result.hunts.filter((h) => !isStarterGeoHuntId(h.id)),
+      });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to load public GeoDrops hunts.';
       res.status(500).json({ error: message });
@@ -3359,6 +3429,24 @@ Return ONLY valid JSON matching the schema.`,
 
       const arAsset = sanitizeGeoDropArAsset(body.arAsset);
 
+      if (!fundingTxSignature) {
+        res.status(400).json({
+          error: 'Valid on-chain Solana Devnet fundingTxSignature is required to create a public GeoDrop hunt.',
+        });
+        return;
+      }
+
+      const verifiedTx = await verifySolanaTransactionOnChain({
+        signature: fundingTxSignature,
+        allowedSigners: [creatorWallet],
+        allowAccountParticipant: body.paidVia === 'pollar',
+        actionLabel: 'GeoDrop hunt escrow funding transaction',
+      });
+      assertAndConsumeTxSignature(
+        verifiedTx.signature,
+        `geohunt:create:${creatorWallet}:${title}`
+      );
+
       const created = await createGeoHunt({
         title,
         landmarkName,
@@ -3367,7 +3455,7 @@ Return ONLY valid JSON matching the schema.`,
           `Walk inside the ${radiusMeters}m geofence around ${landmarkName} and unlock the AR treasure chest.`,
         creatorWallet,
         huntEscrowPubkey,
-        fundingTxSignature,
+        fundingTxSignature: verifiedTx.signature,
         tokenSymbol,
         totalPoolAmount,
         totalChests,
@@ -3379,10 +3467,11 @@ Return ONLY valid JSON matching the schema.`,
         isPublic: true,
       });
 
-      res.status(201).json(created);
+      res.status(201).json({ ...created, txVerification: verifiedTx });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to create GeoDrop hunt.';
-      res.status(500).json({ error: message });
+      const status = /signature|Solana Devnet|signer mismatch|already been used/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
     }
   });
 
@@ -3404,7 +3493,7 @@ Return ONLY valid JSON matching the schema.`,
         res.status(404).json({ error: 'GeoDrop hunt not found.' });
         return;
       }
-      res.json({ hunt });
+      res.json({ hunt, participantCount: hunt.participants.length });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to join GeoDrop hunt.';
       res.status(500).json({ error: message });
@@ -4079,7 +4168,7 @@ Return ONLY valid JSON matching the schema.`,
   const isValidSha256Hex = (val: unknown): val is string =>
     typeof val === 'string' && /^[a-fA-F0-9]{64}$/.test(val.trim());
 
-  app.get('/api/step-stake/pools', (req, res) => {
+  app.get('/api/step-stake/pools', async (req, res) => {
     try {
       const catParam = req.query.category;
       let category: AccountabilityTrackCategory | undefined;
@@ -4092,11 +4181,11 @@ Return ONLY valid JSON matching the schema.`,
       const visibility: 'all' | StepStakeVisibility =
         visRaw === 'solo' || visRaw === 'community' ? visRaw : 'all';
 
-      const pools = listStepStakePools({
+      const pools = (await listStepStakePools({
         category,
         viewerPubkey,
         visibility,
-      });
+      })).filter((p) => !isStarterStepStakeId(p.id));
       res.json({ pools });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to load accountability pools.';
@@ -4104,8 +4193,8 @@ Return ONLY valid JSON matching the schema.`,
     }
   });
 
-  app.get('/api/step-stake/pools/:poolId', (req, res) => {
-    const pool = getStepStakePoolById(String(req.params.poolId || '').trim());
+  app.get('/api/step-stake/pools/:poolId', async (req, res) => {
+    const pool = await getStepStakePoolById(String(req.params.poolId || '').trim());
     if (!pool) {
       res.status(404).json({ error: 'Accountability pool not found.' });
       return;
@@ -4174,6 +4263,7 @@ Return ONLY valid JSON matching the schema.`,
       const verifiedTx = await verifySolanaTransactionOnChain({
         signature: createTxSignature,
         allowedSigners: [creatorPubkey],
+        allowAccountParticipant: body.paidVia === 'pollar',
         actionLabel: 'Track Pool creation transaction',
       });
       assertAndConsumeTxSignature(
@@ -4195,7 +4285,7 @@ Return ONLY valid JSON matching the schema.`,
         ? body.creatorSessionDelegate.trim()
         : null;
 
-      const pool = createStepStakePoolRecord({
+      const pool = await createStepStakePoolRecord({
         title,
         visibility,
         creatorPubkey,
@@ -4250,7 +4340,7 @@ Return ONLY valid JSON matching the schema.`,
         return;
       }
 
-      const existing = getStepStakePoolById(poolId);
+      const existing = await getStepStakePoolById(poolId);
       if (!existing) {
         res.status(404).json({ error: 'Accountability pool not found.' });
         return;
@@ -4265,11 +4355,12 @@ Return ONLY valid JSON matching the schema.`,
       const verifiedTx = await verifySolanaTransactionOnChain({
         signature: stakeTxSignature,
         allowedSigners: [walletPubkey],
+        allowAccountParticipant: body.paidVia === 'pollar',
         actionLabel: 'Track Pool join stake transaction',
       });
       assertAndConsumeTxSignature(verifiedTx.signature, `stepstake:join:${poolId}:${walletPubkey}`);
 
-      const pool = joinStepStakePoolRecord({
+      const pool = await joinStepStakePoolRecord({
         poolId,
         walletPubkey,
         displayName,
@@ -4280,7 +4371,11 @@ Return ONLY valid JSON matching the schema.`,
         res.status(404).json({ error: 'Accountability pool not found.' });
         return;
       }
-      res.json({ pool, txVerification: verifiedTx });
+      res.json({
+        pool,
+        participantCount: pool.totalParticipants,
+        txVerification: verifiedTx,
+      });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to join accountability pool.';
       res.status(400).json({ error: message });
@@ -4319,7 +4414,7 @@ Return ONLY valid JSON matching the schema.`,
         return;
       }
 
-      const poolObj = getStepStakePoolById(poolId);
+      const poolObj = await getStepStakePoolById(poolId);
       const participantObj = poolObj?.participants.find((p) => p.walletPubkey === walletPubkey);
       const allowedSigners = [walletPubkey];
       if (participantObj?.sessionDelegatePubkey) {
@@ -4336,7 +4431,7 @@ Return ONLY valid JSON matching the schema.`,
         `stepstake:checkin:${poolId}:${walletPubkey}:${dayIndex}`
       );
 
-      const result = recordStepStakeDailyCheckin({
+      const result = await recordStepStakeDailyCheckin({
         poolId,
         walletPubkey,
         dayIndex,
@@ -4383,7 +4478,7 @@ Return ONLY valid JSON matching the schema.`,
         `stepstake:slash:${poolId}:${targetWalletPubkey}:${dayIndex}`
       );
 
-      const pool = markStepStakeQuitterSlashed({
+      const pool = await markStepStakeQuitterSlashed({
         poolId,
         targetWalletPubkey,
         dayIndex,
@@ -4417,7 +4512,7 @@ Return ONLY valid JSON matching the schema.`,
       }
 
       // Compute authoritative quote first before verifying & disbursing
-      const quote = computeStepStakeClaimQuote({
+      const quote = await computeStepStakeClaimQuote({
         poolId,
         walletPubkey,
         requestedDayIndex,
@@ -4472,7 +4567,7 @@ Return ONLY valid JSON matching the schema.`,
         });
       }
 
-      const result = settleAndClaimStepStakeRecord({
+      const result = await settleAndClaimStepStakeRecord({
         poolId,
         walletPubkey,
         claimTxSignature: verifiedTx.signature,

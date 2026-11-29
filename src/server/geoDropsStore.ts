@@ -13,6 +13,7 @@ import {
   isSupabaseAuthKeyError,
   markSupabaseKeyRejected,
 } from './supabaseClient.ts';
+import { loadDiskSection, saveDiskSection } from './sharedDiskPersistence.ts';
 
 function getGeoDropsSupabase(): {
   client: SupabaseClient | null;
@@ -103,123 +104,46 @@ export function getGeoDropGlbAsset(assetId: string): StoredGlbBinary | null {
   return glbAssetStore.get(assetId) || null;
 }
 
+interface DiskGeoHuntsSnapshot {
+  hunts: GeoHuntRecord[];
+  claims: GeoHuntClaimRecord[];
+}
+
+const LEGACY_DEMO_HUNT_IDS = new Set<string>([
+  'geodrop-ferry-plaza',
+  'geodrop-campus-quad',
+  'geodrop-shoreditch-courtyard',
+]);
+
+let geoHuntsDiskHydrated = false;
+
+function persistGeoHuntsToDisk(): void {
+  saveDiskSection<DiskGeoHuntsSnapshot>('geo-hunts', {
+    hunts: Array.from(memoryHunts.values()),
+    claims: memoryHuntClaims.slice(0, 300),
+  });
+}
+
 function seedInitialGeoHunts(): void {
-  if (memoryHunts.size > 0) return;
+  if (geoHuntsDiskHydrated) return;
+  geoHuntsDiskHydrated = true;
 
-  const starterHunts: GeoHuntRecord[] = [
-    {
-      id: 'geodrop-ferry-plaza',
-      title: 'Sunrise Seeker Vault',
-      landmarkName: 'Ferry Building Waterfront Plaza',
-      loreHint:
-        'Face the clock tower steps near the palm promenade. The amber chest hovers right inside the open plaza ring.',
-      creatorWallet: '7xActakeExplorer111111111111111111111111111',
-      huntEscrowPubkey: SEED_ESCROW,
-      fundingTxSignature: 'devnet-seed-geodrop-ferry-plaza',
-      tokenSymbol: 'USDC',
-      totalPoolAmount: 50,
-      totalChests: 10,
-      claimsRemaining: 7,
-      rewardPerChest: 5,
-      targetLat: 37.7955,
-      targetLng: -122.3937,
-      radiusMeters: 25,
-      geofencePolygon: [
-        { lat: 37.79572, lng: -122.39398 },
-        { lat: 37.79575, lng: -122.39342 },
-        { lat: 37.79528, lng: -122.39338 },
-        { lat: 37.79526, lng: -122.39396 },
-      ],
-      isPublic: true,
-      participants: [
-        '7xActakeExplorer111111111111111111111111111',
-        '4kSolanaRunner22222222222222222222222222222',
-        '9mSeekerScout333333333333333333333333333333',
-      ],
-      claimedBy: [
-        '4kSolanaRunner22222222222222222222222222222',
-        '9mSeekerScout333333333333333333333333333333',
-        '2pDawnSprinter44444444444444444444444444444',
-      ],
-      createdAt: new Date(Date.now() - 1000 * 60 * 95).toISOString(),
-    },
-    {
-      id: 'geodrop-campus-quad',
-      title: 'Emerald SKR Relay Drop',
-      landmarkName: 'Central Campus Clock Quad',
-      loreHint:
-        'Walk to the stone amphitheater lawn in the center of the quad and align north-east for the floating SKR vault.',
-      creatorWallet: '5vCampusHost5555555555555555555555555555555',
-      huntEscrowPubkey: SEED_ESCROW,
-      fundingTxSignature: 'devnet-seed-geodrop-campus-quad',
-      tokenSymbol: 'SKR',
-      totalPoolAmount: 120,
-      totalChests: 12,
-      claimsRemaining: 9,
-      rewardPerChest: 10,
-      targetLat: 40.7308,
-      targetLng: -73.9973,
-      radiusMeters: 50,
-      geofencePolygon: null,
-      isPublic: true,
-      participants: [
-        '5vCampusHost5555555555555555555555555555555',
-        '8nBuilderGuild66666666666666666666666666666',
-      ],
-      claimedBy: [
-        '8nBuilderGuild66666666666666666666666666666',
-        '3zNightOwl777777777777777777777777777777777',
-        '6wTrailRunner888888888888888888888888888888',
-      ],
-      createdAt: new Date(Date.now() - 1000 * 60 * 210).toISOString(),
-    },
-    {
-      id: 'geodrop-shoreditch-courtyard',
-      title: 'Builders Courtyard Stash',
-      landmarkName: 'Shoreditch Foundry Courtyard',
-      loreHint:
-        'Tight 15m geofence right beside the brick archway mural. Bring steady GPS lock or test indoors first.',
-      creatorWallet: '6dFoundryDrop999999999999999999999999999999',
-      huntEscrowPubkey: SEED_ESCROW,
-      fundingTxSignature: 'devnet-seed-geodrop-shoreditch',
-      tokenSymbol: 'USDC',
-      totalPoolAmount: 40,
-      totalChests: 8,
-      claimsRemaining: 6,
-      rewardPerChest: 5,
-      targetLat: 51.5246,
-      targetLng: -0.0781,
-      radiusMeters: 15,
-      geofencePolygon: null,
-      isPublic: true,
-      participants: ['6dFoundryDrop999999999999999999999999999999'],
-      claimedBy: [
-        '1aLondonWalker11111111111111111111111111111',
-        '2bCoffeeRun22222222222222222222222222222222',
-      ],
-      createdAt: new Date(Date.now() - 1000 * 60 * 340).toISOString(),
-    },
-  ];
+  const saved = loadDiskSection<DiskGeoHuntsSnapshot | null>('geo-hunts', null);
+  if (!saved) return;
 
-  for (const h of starterHunts) {
-    memoryHunts.set(h.id, h);
-    h.claimedBy.forEach((hunterPubkey, idx) => {
-      const claimId = `seed-claim-${h.id}-${idx}`;
-      if (!memoryHuntClaims.some((c) => c.id === claimId)) {
-        memoryHuntClaims.push({
-          id: claimId,
-          huntId: h.id,
-          huntTitle: h.title,
-          landmarkName: h.landmarkName,
-          hunterPubkey,
-          rewardAmount: h.rewardPerChest,
-          tokenSymbol: h.tokenSymbol,
-          claimTxSignature: `${h.fundingTxSignature}-claim-${idx + 1}`,
-          claimedAt: new Date(Date.parse(h.createdAt) + (idx + 1) * 1000 * 60 * 14).toISOString(),
-          arAssetKind: h.arAsset?.kind || 'chest',
-        });
+  if (Array.isArray(saved.hunts)) {
+    for (const h of saved.hunts) {
+      if (h?.id && !LEGACY_DEMO_HUNT_IDS.has(h.id)) {
+        memoryHunts.set(h.id, h);
       }
-    });
+    }
+  }
+  if (Array.isArray(saved.claims)) {
+    for (const c of saved.claims) {
+      if (c?.id && !LEGACY_DEMO_HUNT_IDS.has(c.huntId)) {
+        memoryHuntClaims.push(c);
+      }
+    }
   }
 }
 
@@ -313,10 +237,30 @@ function hydrateRow(
   };
 }
 
+export const STARTER_GEO_HUNT_IDS = new Set<string>([
+  'geodrop-ferry-plaza',
+  'geodrop-campus-quad',
+  'geodrop-shoreditch-courtyard',
+]);
+
+export function isStarterGeoHuntId(id: string): boolean {
+  return STARTER_GEO_HUNT_IDS.has(id);
+}
+
+function sortPublicHuntsUserFirst(hunts: GeoHuntRecord[]): GeoHuntRecord[] {
+  return [...hunts].sort((a, b) => {
+    const aStarter = isStarterGeoHuntId(a.id) ? 1 : 0;
+    const bStarter = isStarterGeoHuntId(b.id) ? 1 : 0;
+    if (aStarter !== bStarter) return aStarter - bStarter;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+}
+
 export async function listPublicGeoHunts(): Promise<{
   storageMode: 'supabase' | 'memory';
   hunts: GeoHuntRecord[];
 }> {
+  seedInitialGeoHunts();
   const { client: sb, mode } = getGeoDropsSupabase();
   if (sb && mode !== 'memory') {
     try {
@@ -325,7 +269,7 @@ export async function listPublicGeoHunts(): Promise<{
         .select('*')
         .eq('is_public', true)
         .order('created_at', { ascending: false })
-        .limit(50);
+        .limit(80);
 
       if (error) {
         handleGeoDropsSupabaseError(error, mode);
@@ -346,10 +290,20 @@ export async function listPublicGeoHunts(): Promise<{
         const hydrated = (huntRows as SupabaseGeoHuntRow[]).map((row) =>
           hydrateRow(row, participantRows)
         );
-        // If table exists but is empty, blend in memory hunts so new setups still show starter hunts
-        if (hydrated.length > 0) {
-          return { storageMode: 'supabase', hunts: hydrated };
+        // Merge Supabase records + any local memory records/starters (deduped by id, Supabase authoritative)
+        const merged = new Map<string, GeoHuntRecord>();
+        for (const h of hydrated) {
+          merged.set(h.id, h);
         }
+        for (const mem of memoryHunts.values()) {
+          if (mem.isPublic && !merged.has(mem.id)) {
+            merged.set(mem.id, mem);
+          }
+        }
+        return {
+          storageMode: 'supabase',
+          hunts: sortPublicHuntsUserFirst(Array.from(merged.values())),
+        };
       }
     } catch (err) {
       handleGeoDropsSupabaseError(err, mode);
@@ -357,10 +311,9 @@ export async function listPublicGeoHunts(): Promise<{
     }
   }
 
-  seedInitialGeoHunts();
-  const hunts = Array.from(memoryHunts.values())
-    .filter((h) => h.isPublic)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const hunts = sortPublicHuntsUserFirst(
+    Array.from(memoryHunts.values()).filter((h) => h.isPublic)
+  );
 
   return { storageMode: 'memory', hunts };
 }
@@ -434,6 +387,7 @@ export async function createGeoHunt(input: CreateGeoHuntPayload): Promise<{
   };
 
   memoryHunts.set(record.id, record);
+  persistGeoHuntsToDisk();
 
   const { client: sb, mode } = getGeoDropsSupabase();
   if (sb && mode !== 'memory') {
@@ -501,6 +455,7 @@ export async function joinGeoHunt(
   };
 
   memoryHunts.set(huntId, updated);
+  persistGeoHuntsToDisk();
 
   const { client: sb, mode } = getGeoDropsSupabase();
   if (sb && mode !== 'memory') {
@@ -567,6 +522,7 @@ export async function recordGeoHuntClaim(params: {
     claimedAt: claimedAtIso,
     arAssetKind: updated.arAsset?.kind || 'chest',
   });
+  persistGeoHuntsToDisk();
 
   const { client: sb, mode } = getGeoDropsSupabase();
   if (sb && mode !== 'memory') {

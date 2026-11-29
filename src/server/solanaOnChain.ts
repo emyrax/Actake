@@ -109,6 +109,7 @@ function sleep(ms: number): Promise<void> {
 export async function verifySolanaTransactionOnChain(params: {
   signature: string;
   allowedSigners?: string[];
+  allowAccountParticipant?: boolean;
   actionLabel?: string;
 }): Promise<OnChainTxVerificationResult> {
   const sig = String(params.signature || '').trim();
@@ -139,8 +140,9 @@ export async function verifySolanaTransactionOnChain(params: {
     };
   } | null = null;
 
-  // Retry up to 4 times (~3.5s window) so freshly-broadcast wallet signatures finish indexing on Devnet RPC
-  for (let attempt = 0; attempt < 4; attempt++) {
+  // Retry up to 8 times (~7.5s window) so freshly-broadcast wallet / Pollar signatures finish indexing on Devnet RPC
+  const maxAttempts = 8;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const [statusRes, txRes] = await Promise.all([
       rpcCall<{
         value?: Array<{
@@ -173,13 +175,12 @@ export async function verifySolanaTransactionOnChain(params: {
     if (txEntry && (statusEntry || txEntry.slot)) {
       break;
     }
-    if (statusEntry && !txEntry && attempt < 3) {
-      await sleep(850);
-      continue;
+    if (statusEntry && statusEntry.err === null && attempt >= 4) {
+      // Confirmed/processed on Devnet with err === null even if full parsed tx lags slightly
+      break;
     }
-    if (!statusEntry && !txEntry && attempt < 3) {
+    if (attempt < maxAttempts - 1) {
       await sleep(900);
-      continue;
     }
   }
 
@@ -198,11 +199,13 @@ export async function verifySolanaTransactionOnChain(params: {
 
   const rawKeys = txEntry?.transaction?.message?.accountKeys || [];
   const signers: string[] = [];
+  const allAccountKeys: string[] = [];
   let feePayer: string | null = null;
 
   rawKeys.forEach((entry, idx) => {
     const pubkey = typeof entry === 'string' ? entry : entry?.pubkey || '';
     if (!pubkey) return;
+    allAccountKeys.push(pubkey);
     if (idx === 0) feePayer = pubkey;
     if (typeof entry === 'string') {
       if (idx === 0) signers.push(pubkey);
@@ -212,8 +215,12 @@ export async function verifySolanaTransactionOnChain(params: {
   });
 
   if (normalizedAllowed.length > 0 && signers.length > 0) {
-    const matched = normalizedAllowed.some((allowed) => signers.includes(allowed));
-    if (!matched) {
+    const matchedSigner = normalizedAllowed.some((allowed) => signers.includes(allowed));
+    const matchedParticipant =
+      Boolean(params.allowAccountParticipant) &&
+      normalizedAllowed.some((allowed) => allAccountKeys.includes(allowed));
+
+    if (!matchedSigner && !matchedParticipant) {
       throw new Error(
         `${label} signer mismatch on Solana Devnet. Expected signature from ${normalizedAllowed[0].slice(0, 6)}...`
       );

@@ -35,7 +35,7 @@ import { shortenAddress, signActakeTransaction } from '../solana/walletManager';
 import { MascotDisplay } from './MascotDisplay';
 import { EmptyState, ErrorStateCard, LobbyLayoutSkeleton } from './UiPrimitives';
 
-interface LobbyPool {
+export interface LobbyPool {
   id: string;
   poolPubkey: string;
   title: string;
@@ -68,6 +68,11 @@ interface SquadLobbyViewProps {
   onBack: () => void;
   onRequestConnectWallet: () => void;
   onLaunchBrowserCheckin: (stake: StakeCommitment, poolId: string) => void;
+  onExecutePoolJoinStake?: (pool: LobbyPool) => Promise<{
+    signature: string;
+    paidVia: 'pollar' | 'solana-tx';
+  }>;
+  onJoinedPool?: (pool: LobbyPool, signature: string, participantCount: number) => void;
 }
 
 function formatAlarm12h(hour: number, minute: number): string {
@@ -82,6 +87,8 @@ export const SquadLobbyView: React.FC<SquadLobbyViewProps> = ({
   onBack,
   onRequestConnectWallet,
   onLaunchBrowserCheckin,
+  onExecutePoolJoinStake,
+  onJoinedPool,
 }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -156,34 +163,75 @@ export const SquadLobbyView: React.FC<SquadLobbyViewProps> = ({
     setJoinNotice(null);
     setError(null);
     try {
-      const recentBlockhash = await fetchLatestDevnetBlockhash();
-      const tx = buildActakeEscrowTransaction({
-        payerPublicKey: wallet.publicKey,
-        recentBlockhash,
-        instructionType: 'join_pool',
-        escrowPda: pool.poolPubkey,
-        token: pool.tokenSymbol,
-        amount: pool.stakeAmount,
-        metadata: { poolId: pool.id, source: 'web-squad-lobby' },
-      });
-      const { signature } = await signActakeTransaction(tx, wallet);
+      let signature = '';
+      let paidVia: 'pollar' | 'solana-tx' =
+        wallet.connectionKind === 'pollar' && wallet.pollarCustody !== 'external'
+          ? 'pollar'
+          : 'solana-tx';
 
-      const resp = await fetch(`/api/pools/${encodeURIComponent(pool.id)}/join`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userPubkey: wallet.publicKey,
-          displayName: shortenAddress(wallet.publicKey, 4),
-          joinedTxSignature: signature,
-        }),
-      });
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => ({}));
-        throw new Error(body.error || 'Failed to record pool join.');
+      if (onExecutePoolJoinStake) {
+        const res = await onExecutePoolJoinStake(pool);
+        signature = res.signature;
+        paidVia = res.paidVia;
+      } else {
+        const recentBlockhash = await fetchLatestDevnetBlockhash();
+        const tx = buildActakeEscrowTransaction({
+          payerPublicKey: wallet.publicKey,
+          recentBlockhash,
+          instructionType: 'join_pool',
+          escrowPda: pool.poolPubkey,
+          token: pool.tokenSymbol,
+          amount: pool.stakeAmount,
+          metadata: { poolId: pool.id, source: 'web-squad-lobby' },
+        });
+        const signed = await signActakeTransaction(tx, wallet, { requireBroadcast: true });
+        signature = signed.signature;
       }
+
+      const displayName = wallet.username
+        ? `@${wallet.username}`
+        : shortenAddress(wallet.publicKey, 4);
+
+      let joinedData: { pool?: LobbyPool; participantCount?: number; error?: string } | null = null;
+      let lastError = 'Failed to validate and record pool join.';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const resp = await fetch(`/api/pools/${encodeURIComponent(pool.id)}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userPubkey: wallet.publicKey,
+            displayName,
+            joinedTxSignature: signature,
+            paidVia,
+          }),
+        });
+        const body = (await resp.json().catch(() => ({}))) as {
+          pool?: LobbyPool;
+          participantCount?: number;
+          error?: string;
+        };
+        if (resp.ok && body.pool) {
+          joinedData = body;
+          break;
+        }
+        lastError = body.error || lastError;
+        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        break;
+      }
+
+      if (!joinedData?.pool) {
+        throw new Error(lastError);
+      }
+
+      const updatedPool = joinedData.pool;
+      const updatedCount = joinedData.participantCount ?? updatedPool.participantCount;
       setJoinNotice(
-        `Matched $${pool.stakeAmount} ${pool.tokenSymbol} & joined pool (${signature.slice(0, 14)}...).`
+        `Verified on-chain! Matched $${pool.stakeAmount} ${pool.tokenSymbol} & joined pool (${updatedCount} staked · ${signature.slice(0, 14)}...).`
       );
+      onJoinedPool?.(updatedPool, signature, updatedCount);
       await loadLobby();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to join squad pool.');

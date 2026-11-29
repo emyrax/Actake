@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, BellRing, Camera, ShieldAlert, Volume2, VolumeX } from 'lucide-react';
+import { AlertTriangle, BellRing, Camera, ShieldAlert } from 'lucide-react';
 import { RandomizedTargetPrompt, StakeCommitment } from '../types/actake';
 import { MascotLoader } from './MascotDisplay';
 
@@ -8,8 +8,6 @@ interface AlarmChallengeModalProps {
   challenge: RandomizedTargetPrompt | null;
   loading: boolean;
   error: string | null;
-  muted: boolean;
-  onToggleMute: () => void;
   onRetryGenerate: () => void;
   onProceedToCamera: () => void;
 }
@@ -19,8 +17,6 @@ export const AlarmChallengeModal: React.FC<AlarmChallengeModalProps> = ({
   challenge,
   loading,
   error,
-  muted,
-  onToggleMute,
   onRetryGenerate,
   onProceedToCamera,
 }) => {
@@ -45,15 +41,6 @@ export const AlarmChallengeModal: React.FC<AlarmChallengeModalProps> = ({
               </div>
             </div>
           </div>
-
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'Unmute alarm audio' : 'Mute alarm audio'}
-            className="min-h-[40px] min-w-[40px] rounded-xl bg-white/20 hover:bg-white/30 flex items-center justify-center transition-colors shrink-0"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
         </div>
 
         {/* Challenge Body */}

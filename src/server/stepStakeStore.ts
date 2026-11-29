@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import type {
   AccountabilityTrackCategory,
@@ -10,11 +11,223 @@ import type {
   StepStakeVisibility,
 } from '../features/accountability-pools/types.ts';
 import { calculateDailyPayoutBreakdown } from '../utils/stakePayouts.ts';
+import {
+  getServerSupabaseClient,
+  isSupabaseAuthKeyError,
+  markSupabaseKeyRejected,
+} from './supabaseClient.ts';
+import { loadDiskSection, saveDiskSection } from './sharedDiskPersistence.ts';
 
 const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
 const SKR_DEVNET_MINT = 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3';
 
+export const STARTER_STEP_STAKE_IDS = new Set<string>([
+  'step-stake-seeker-10k',
+  'step-stake-iron-gym-45',
+  'step-stake-deep-study-90',
+]);
+
+export function isStarterStepStakeId(id: string): boolean {
+  return STARTER_STEP_STAKE_IDS.has(id);
+}
+
 const memoryStepStakePools = new Map<string, StepStakePool>();
+let stepStakeSchemaMissingUntil = 0;
+
+function isStepStakeMissingSchemaError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    /could not find the table|schema cache|does not exist/i.test(msg)
+  );
+}
+
+function getStepStakeSupabase(): {
+  client: SupabaseClient | null;
+  mode: 'service-role' | 'public' | 'memory';
+} {
+  if (Date.now() < stepStakeSchemaMissingUntil) {
+    return { client: null, mode: 'memory' };
+  }
+  const resolved = getServerSupabaseClient();
+  return { client: resolved.client, mode: resolved.mode };
+}
+
+function handleStepStakeSupabaseError(
+  err: unknown,
+  attemptedMode: 'service-role' | 'public'
+): void {
+  if (isSupabaseAuthKeyError(err)) {
+    markSupabaseKeyRejected(attemptedMode, err);
+    return;
+  }
+  if (isStepStakeMissingSchemaError(err as { code?: string; message?: string })) {
+    stepStakeSchemaMissingUntil = Date.now() + 30_000;
+  }
+}
+
+interface SupabaseStepStakeRow {
+  id: string;
+  pool_numeric_id: number | string;
+  pool_pda: string;
+  vault_pda: string;
+  title: string;
+  visibility: string;
+  creator_pubkey: string;
+  category: number;
+  token_symbol: string;
+  mint: string;
+  stake_amount: number | string;
+  daily_principal: number | string;
+  target_metric: number;
+  duration_days: number;
+  start_timestamp_sec: number | string;
+  skr_multiplier_bps: number;
+  gym_location_name?: string | null;
+  gym_lat?: number | null;
+  gym_lng?: number | null;
+  gym_radius_meters?: number | null;
+  total_participants: number;
+  active_participants: number;
+  forfeited_vault_balance: number | string;
+  create_tx_signature: string;
+  onchain_mode: string;
+  participants: StepStakeParticipant[] | null;
+  checkins: StepStakeCheckinReceipt[] | null;
+  created_at: string;
+}
+
+function mapRowToStepStakePool(row: SupabaseStepStakeRow): StepStakePool {
+  const categoryNum = Number(row.category);
+  const category: AccountabilityTrackCategory =
+    categoryNum === 1 ? 1 : categoryNum === 2 ? 2 : 0;
+  const visibility: StepStakeVisibility =
+    row.visibility === 'community' ? 'community' : 'solo';
+  const tokenSymbol = row.token_symbol === 'SKR' ? 'SKR' : 'USDC';
+  const stakeAmount = Number(row.stake_amount ?? 10);
+  const durationDays = Math.max(1, Number(row.duration_days ?? 7));
+  const dailyPrincipal =
+    Number(row.daily_principal) > 0
+      ? Number(row.daily_principal)
+      : calculateDailyPayoutBreakdown({
+          totalStake: stakeAmount,
+          totalDays: durationDays,
+          token: tokenSymbol,
+          visibility,
+        }).baseDailyPrincipal;
+
+  const participants = Array.isArray(row.participants) ? row.participants : [];
+  const checkins = Array.isArray(row.checkins) ? row.checkins : [];
+
+  return {
+    id: String(row.id),
+    poolNumericId: Number(row.pool_numeric_id ?? 1),
+    poolPda: String(row.pool_pda ?? ''),
+    vaultPda: String(row.vault_pda ?? ''),
+    title: String(row.title ?? 'Track Pool'),
+    visibility,
+    creatorPubkey: String(row.creator_pubkey ?? ''),
+    category,
+    tokenSymbol,
+    mint: String(row.mint ?? (tokenSymbol === 'SKR' ? SKR_DEVNET_MINT : USDC_DEVNET_MINT)),
+    stakeAmount,
+    dailyPrincipal,
+    targetMetric: Math.max(1, Number(row.target_metric ?? 1)),
+    durationDays,
+    startTimestampSec: Number(row.start_timestamp_sec ?? Math.floor(Date.now() / 1000)),
+    skrMultiplierBps: Number(row.skr_multiplier_bps ?? 10000),
+    gymLocationName: row.gym_location_name ?? null,
+    gymLat: typeof row.gym_lat === 'number' ? row.gym_lat : null,
+    gymLng: typeof row.gym_lng === 'number' ? row.gym_lng : null,
+    gymRadiusMeters: typeof row.gym_radius_meters === 'number' ? row.gym_radius_meters : undefined,
+    totalParticipants: Number(row.total_participants ?? participants.length),
+    activeParticipants: Number(row.active_participants ?? participants.length),
+    forfeitedVaultBalance: Number(row.forfeited_vault_balance ?? 0),
+    createTxSignature: String(row.create_tx_signature ?? ''),
+    onchainMode: row.onchain_mode === 'anchor-cpi' ? 'anchor-cpi' : 'devnet-spl-memo',
+    participants,
+    checkins,
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+  };
+}
+
+function serializeStepStakePoolRow(pool: StepStakePool): SupabaseStepStakeRow {
+  return {
+    id: pool.id,
+    pool_numeric_id: pool.poolNumericId,
+    pool_pda: pool.poolPda,
+    vault_pda: pool.vaultPda,
+    title: pool.title,
+    visibility: pool.visibility,
+    creator_pubkey: pool.creatorPubkey,
+    category: pool.category,
+    token_symbol: pool.tokenSymbol,
+    mint: pool.mint,
+    stake_amount: pool.stakeAmount,
+    daily_principal: pool.dailyPrincipal,
+    target_metric: pool.targetMetric,
+    duration_days: pool.durationDays,
+    start_timestamp_sec: pool.startTimestampSec,
+    skr_multiplier_bps: pool.skrMultiplierBps,
+    gym_location_name: pool.gymLocationName ?? null,
+    gym_lat: pool.gymLat ?? null,
+    gym_lng: pool.gymLng ?? null,
+    gym_radius_meters: pool.gymRadiusMeters ?? null,
+    total_participants: pool.totalParticipants,
+    active_participants: pool.activeParticipants,
+    forfeited_vault_balance: pool.forfeitedVaultBalance,
+    create_tx_signature: pool.createTxSignature,
+    onchain_mode: pool.onchainMode,
+    participants: pool.participants,
+    checkins: pool.checkins,
+    created_at: pool.createdAt,
+  };
+}
+
+let stepStakeDiskHydrated = false;
+
+function persistStepStakeDiskSnapshot(): void {
+  saveDiskSection<StepStakePool[]>('step-stake', Array.from(memoryStepStakePools.values()));
+}
+
+async function persistStepStakePool(pool: StepStakePool): Promise<'supabase' | 'memory'> {
+  // Always keep participant counts strictly synchronized with unique validated participants
+  pool.totalParticipants = pool.participants.length;
+  pool.activeParticipants = pool.participants.filter((p) => !p.isEliminated).length;
+
+  memoryStepStakePools.set(pool.id, pool);
+  persistStepStakeDiskSnapshot();
+
+  const { client: sb, mode } = getStepStakeSupabase();
+  if (!sb || mode === 'memory') return 'memory';
+  try {
+    const { error } = await sb
+      .from('step_stake_pools')
+      .upsert(serializeStepStakePoolRow(pool), { onConflict: 'id' });
+    if (error) {
+      handleStepStakeSupabaseError(error, mode);
+      return 'memory';
+    }
+    return 'supabase';
+  } catch (err) {
+    handleStepStakeSupabaseError(err, mode);
+    return 'memory';
+  }
+}
+
+function sortStepStakePoolsUserFirst(pools: StepStakePool[]): StepStakePool[] {
+  return [...pools].sort((a, b) => {
+    const aStarter = isStarterStepStakeId(a.id) ? 1 : 0;
+    const bStarter = isStarterStepStakeId(b.id) ? 1 : 0;
+    if (aStarter !== bStarter) return aStarter - bStarter;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+}
 
 function shortenPk(pk: string): string {
   return pk.length > 12 ? `${pk.slice(0, 4)}...${pk.slice(-4)}` : pk;
@@ -28,299 +241,65 @@ function makeInitials(name: string): string {
 }
 
 function seedStarterStepStakePools(): void {
-  if (memoryStepStakePools.size > 0) return;
+  if (stepStakeDiskHydrated) return;
+  stepStakeDiskHydrated = true;
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  // Start pools 2 days ago so Day 1-2 have realistic check-ins, and 1 quitter is eligible for permissionless slash crank!
-  const twoDaysAgoSec = nowSec - 2 * 86_400;
-  const oneDayAgoSec = nowSec - 86_400;
-  const completedPoolStartSec = nowSec - 8 * 86_400;
-
-  const starterPools: StepStakePool[] = [
-    {
-      id: 'step-stake-seeker-10k',
-      poolNumericId: 1001,
-      poolPda: 'StpPda7xSeeker10kChallenge1111111111111111',
-      vaultPda: 'StpVlt7xSeeker10kVault11111111111111111111',
-      title: 'Seeker 8,000 Steps Sprint',
-      visibility: 'community',
-      creatorPubkey: '7xSeekerSteps11111111111111111111111111111',
-      category: 0,
-      tokenSymbol: 'SKR',
-      mint: SKR_DEVNET_MINT,
-      stakeAmount: 20,
-      dailyPrincipal: calculateDailyPayoutBreakdown({ totalStake: 20, totalDays: 7, token: 'SKR', visibility: 'community' }).baseDailyPrincipal,
-      targetMetric: 8000,
-      durationDays: 7,
-      startTimestampSec: twoDaysAgoSec,
-      skrMultiplierBps: 12000,
-      totalParticipants: 4,
-      activeParticipants: 3,
-      forfeitedVaultBalance: 20,
-      createTxSignature: '5xStepPoolCreateSeeker8kDevnetDemo1111111111111111111111111111111111111',
-      onchainMode: 'devnet-spl-memo',
-      participants: [
-        {
-          walletPubkey: '7xSeekerSteps11111111111111111111111111111',
-          displayName: 'Tobi (Seeker)',
-          initials: 'TS',
-          daysCompleted: 2,
-          lastCheckinDay: 2,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '9d4f7b2a1c8e3f0561a9e74b2c1d8f3e4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d',
-          stakeTxSignature: '4kStakeTobiStepsDevnet1111111111111111111111111111111111111111111111',
-          joinedAt: new Date(twoDaysAgoSec * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '4mSolanaWalker2222222222222222222222222222',
-          displayName: 'Maya',
-          initials: 'MA',
-          daysCompleted: 2,
-          lastCheckinDay: 2,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '3a8c5e1f9b7d2a4c6e8f0a1b3c5d7e9f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d',
-          stakeTxSignature: '3jStakeMayaStepsDevnet2222222222222222222222222222222222222222222222',
-          joinedAt: new Date((twoDaysAgoSec + 1200) * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '9qMissedRunner3333333333333333333333333333',
-          displayName: 'Devon (Overdue)',
-          initials: 'DE',
-          daysCompleted: 1,
-          lastCheckinDay: 1,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '1f2e3d4c5b6a79887766554433221100ffeeddccbbaa99887766554433221100',
-          stakeTxSignature: '2hStakeDevonStepsDevnet333333333333333333333333333333333333333333333',
-          joinedAt: new Date((twoDaysAgoSec + 2400) * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '6pQuitterFour44444444444444444444444444444',
-          displayName: 'Kofi',
-          initials: 'KO',
-          daysCompleted: 0,
-          lastCheckinDay: 0,
-          isEliminated: true,
-          hasClaimed: false,
-          latestProofHash: null,
-          stakeTxSignature: '2gStakeKofiStepsDevnet4444444444444444444444444444444444444444444444',
-          slashTxSignature: '4vSlashKofiDay1Devnet4444444444444444444444444444444444444444444444',
-          joinedAt: new Date((twoDaysAgoSec + 3600) * 1000).toISOString(),
-        },
-      ],
-      checkins: [
-        {
-          id: 'chk-steps-1',
-          poolId: 'step-stake-seeker-10k',
-          userPubkey: '7xSeekerSteps11111111111111111111111111111',
-          displayName: 'Tobi (Seeker)',
-          dayIndex: 2,
-          metricAchieved: 9420,
-          proofHash: '9d4f7b2a1c8e3f0561a9e74b2c1d8f3e4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d',
-          txSignature: '5cCheckinTobiDay2Devnet11111111111111111111111111111111111111111111',
-          onchainMode: 'devnet-spl-memo',
-          verifiedAt: new Date((nowSec - 14_400) * 1000).toISOString(),
-        },
-        {
-          id: 'chk-steps-2',
-          poolId: 'step-stake-seeker-10k',
-          userPubkey: '4mSolanaWalker2222222222222222222222222222',
-          displayName: 'Maya',
-          dayIndex: 2,
-          metricAchieved: 8615,
-          proofHash: '3a8c5e1f9b7d2a4c6e8f0a1b3c5d7e9f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d',
-          txSignature: '4bCheckinMayaDay2Devnet22222222222222222222222222222222222222222222',
-          onchainMode: 'devnet-spl-memo',
-          verifiedAt: new Date((nowSec - 21_600) * 1000).toISOString(),
-        },
-      ],
-      createdAt: new Date(twoDaysAgoSec * 1000).toISOString(),
-    },
-    {
-      id: 'step-stake-iron-gym-45',
-      poolNumericId: 1002,
-      poolPda: 'GymPda8xIronFoundry45Min111111111111111111',
-      vaultPda: 'GymVlt8xIronFoundryVault111111111111111111',
-      title: '45-Min Iron Gym Club',
-      visibility: 'community',
-      creatorPubkey: '8vGymCaptain555555555555555555555555555555',
-      category: 1,
-      tokenSymbol: 'USDC',
-      mint: USDC_DEVNET_MINT,
-      stakeAmount: 25,
-      dailyPrincipal: calculateDailyPayoutBreakdown({ totalStake: 25, totalDays: 7, token: 'USDC', visibility: 'community' }).baseDailyPrincipal,
-      targetMetric: 45,
-      durationDays: 7,
-      startTimestampSec: oneDayAgoSec,
-      skrMultiplierBps: 10000,
-      gymLocationName: 'Foundry Athletics Club',
-      gymLat: 37.7897,
-      gymLng: -122.4014,
-      gymRadiusMeters: 150,
-      totalParticipants: 3,
-      activeParticipants: 2,
-      forfeitedVaultBalance: 25,
-      createTxSignature: '5yGymPoolCreateFoundry45DevnetDemo222222222222222222222222222222222222',
-      onchainMode: 'devnet-spl-memo',
-      participants: [
-        {
-          walletPubkey: '8vGymCaptain555555555555555555555555555555',
-          displayName: 'Sarah',
-          initials: 'SA',
-          daysCompleted: 1,
-          lastCheckinDay: 1,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '7e6d5c4b3a29182736455463728190a1b2c3d4e5f60718293a4b5c6d7e8f9012',
-          stakeTxSignature: '3rStakeSarahGymDevnet5555555555555555555555555555555555555555555555',
-          joinedAt: new Date(oneDayAgoSec * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '5nLifterSix6666666666666666666666666666666',
-          displayName: 'Nikhil',
-          initials: 'NI',
-          daysCompleted: 1,
-          lastCheckinDay: 1,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '8f7e6d5c4b3a29182736455463728190abcdef1234567890fedcba0987654321',
-          stakeTxSignature: '3sStakeNikhilGymDevnet666666666666666666666666666666666666666666666',
-          joinedAt: new Date((oneDayAgoSec + 1800) * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '3wSkippedLegDay777777777777777777777777777',
-          displayName: 'Liam',
-          initials: 'LI',
-          daysCompleted: 0,
-          lastCheckinDay: 0,
-          isEliminated: true,
-          hasClaimed: false,
-          latestProofHash: null,
-          stakeTxSignature: '3tStakeLiamGymDevnet77777777777777777777777777777777777777777777777',
-          slashTxSignature: '4wSlashLiamDay1Devnet7777777777777777777777777777777777777777777777',
-          joinedAt: new Date((oneDayAgoSec + 3600) * 1000).toISOString(),
-        },
-      ],
-      checkins: [
-        {
-          id: 'chk-gym-1',
-          poolId: 'step-stake-iron-gym-45',
-          userPubkey: '8vGymCaptain555555555555555555555555555555',
-          displayName: 'Sarah',
-          dayIndex: 1,
-          metricAchieved: 52,
-          proofHash: '7e6d5c4b3a29182736455463728190a1b2c3d4e5f60718293a4b5c6d7e8f9012',
-          txSignature: '5dCheckinSarahGymDay1Devnet5555555555555555555555555555555555555555',
-          onchainMode: 'devnet-spl-memo',
-          verifiedAt: new Date((nowSec - 18_000) * 1000).toISOString(),
-        },
-      ],
-      createdAt: new Date(oneDayAgoSec * 1000).toISOString(),
-    },
-    {
-      id: 'step-stake-deep-study-90',
-      poolNumericId: 1003,
-      poolPda: 'StdPda9xDeepStudySprint1111111111111111111',
-      vaultPda: 'StdVlt9xDeepStudyVault11111111111111111111',
-      title: 'Builders Deep Study 60m',
-      visibility: 'community',
-      creatorPubkey: '9zStudyBuilder8888888888888888888888888888',
-      category: 2,
-      tokenSymbol: 'SKR',
-      mint: SKR_DEVNET_MINT,
-      stakeAmount: 15,
-      dailyPrincipal: calculateDailyPayoutBreakdown({ totalStake: 15, totalDays: 7, token: 'SKR', visibility: 'community' }).baseDailyPrincipal,
-      targetMetric: 60,
-      durationDays: 7,
-      startTimestampSec: completedPoolStartSec,
-      skrMultiplierBps: 12000,
-      totalParticipants: 3,
-      activeParticipants: 2,
-      forfeitedVaultBalance: 15,
-      createTxSignature: '5zStudyPoolCreateDeep60DevnetDemo333333333333333333333333333333333333',
-      onchainMode: 'devnet-spl-memo',
-      participants: [
-        {
-          walletPubkey: '9zStudyBuilder8888888888888888888888888888',
-          displayName: 'Elena',
-          initials: 'EL',
-          daysCompleted: 7,
-          lastCheckinDay: 7,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f9a1b3c',
-          stakeTxSignature: '3uStakeElenaStudyDevnet88888888888888888888888888888888888888888888',
-          joinedAt: new Date(completedPoolStartSec * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '2kRustScholar99999999999999999999999999999',
-          displayName: 'Chidi',
-          initials: 'CH',
-          daysCompleted: 7,
-          lastCheckinDay: 7,
-          isEliminated: false,
-          hasClaimed: false,
-          latestProofHash:
-            '4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f9a1b3c5d',
-          stakeTxSignature: '3vStakeChidiStudyDevnet99999999999999999999999999999999999999999999',
-          joinedAt: new Date((completedPoolStartSec + 600) * 1000).toISOString(),
-        },
-        {
-          walletPubkey: '1mTabSwitcher00000000000000000000000000000',
-          displayName: 'Alex',
-          initials: 'AL',
-          daysCompleted: 2,
-          lastCheckinDay: 2,
-          isEliminated: true,
-          hasClaimed: false,
-          latestProofHash: null,
-          stakeTxSignature: '3wStakeAlexStudyDevnet000000000000000000000000000000000000000000000',
-          slashTxSignature: '4xSlashAlexDay3Devnet0000000000000000000000000000000000000000000000',
-          joinedAt: new Date((completedPoolStartSec + 1200) * 1000).toISOString(),
-        },
-      ],
-      checkins: [
-        {
-          id: 'chk-study-1',
-          poolId: 'step-stake-deep-study-90',
-          userPubkey: '9zStudyBuilder8888888888888888888888888888',
-          displayName: 'Elena',
-          dayIndex: 7,
-          metricAchieved: 68,
-          proofHash: '2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f9a1b3c',
-          txSignature: '5eCheckinElenaStudyDay7Devnet88888888888888888888888888888888888888',
-          onchainMode: 'devnet-spl-memo',
-          verifiedAt: new Date((nowSec - 43_200) * 1000).toISOString(),
-        },
-      ],
-      createdAt: new Date(completedPoolStartSec * 1000).toISOString(),
-    },
-  ];
-
-  for (const pool of starterPools) {
-    memoryStepStakePools.set(pool.id, pool);
+  const saved = loadDiskSection<StepStakePool[]>('step-stake', []);
+  if (!Array.isArray(saved)) return;
+  for (const pool of saved) {
+    if (pool?.id && !STARTER_STEP_STAKE_IDS.has(pool.id)) {
+      memoryStepStakePools.set(pool.id, pool);
+    }
   }
 }
 
-export function listStepStakePools(options?: {
+export async function listStepStakePools(options?: {
   category?: AccountabilityTrackCategory;
   viewerPubkey?: string | null;
   visibility?: 'all' | StepStakeVisibility;
-}): StepStakePool[] {
+}): Promise<StepStakePool[]> {
   seedStarterStepStakePools();
   const viewer = (options?.viewerPubkey || '').trim();
   const visFilter = options?.visibility || 'all';
-  const all = Array.from(memoryStepStakePools.values()).sort(
-    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
-  );
+
+  const merged = new Map<string, StepStakePool>();
+
+  const { client: sb, mode } = getStepStakeSupabase();
+  if (sb && mode !== 'memory') {
+    try {
+      let query = sb
+        .from('step_stake_pools')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(80);
+      if (visFilter === 'community') {
+        query = query.eq('visibility', 'community');
+      } else if (visFilter === 'solo') {
+        if (!viewer) return [];
+        query = query.eq('visibility', 'solo').eq('creator_pubkey', viewer);
+      }
+      const { data, error } = await query;
+      if (error) {
+        handleStepStakeSupabaseError(error, mode);
+      } else if (Array.isArray(data)) {
+        for (const row of data as SupabaseStepStakeRow[]) {
+          const mapped = mapRowToStepStakePool(row);
+          merged.set(mapped.id, mapped);
+          memoryStepStakePools.set(mapped.id, mapped);
+        }
+      }
+    } catch (err) {
+      handleStepStakeSupabaseError(err, mode);
+    }
+  }
+
+  for (const mem of memoryStepStakePools.values()) {
+    if (!merged.has(mem.id)) {
+      merged.set(mem.id, mem);
+    }
+  }
+
+  const all = sortStepStakePoolsUserFirst(Array.from(merged.values()));
   return all.filter((p) => {
     // Enforce strict Solo privacy: private solo pools are ONLY visible to their creator
     if (p.visibility === 'solo') {
@@ -338,18 +317,37 @@ export function listStepStakePools(options?: {
   });
 }
 
-export function getStepStakePoolById(poolId: string): StepStakePool | null {
+export async function getStepStakePoolById(poolId: string): Promise<StepStakePool | null> {
   seedStarterStepStakePools();
+  const { client: sb, mode } = getStepStakeSupabase();
+  if (sb && mode !== 'memory') {
+    try {
+      const { data, error } = await sb
+        .from('step_stake_pools')
+        .select('*')
+        .eq('id', poolId)
+        .maybeSingle();
+      if (error) {
+        handleStepStakeSupabaseError(error, mode);
+      } else if (data) {
+        const mapped = mapRowToStepStakePool(data as SupabaseStepStakeRow);
+        memoryStepStakePools.set(mapped.id, mapped);
+        return mapped;
+      }
+    } catch (err) {
+      handleStepStakeSupabaseError(err, mode);
+    }
+  }
   return memoryStepStakePools.get(poolId) || null;
 }
 
-export function createStepStakePoolRecord(
+export async function createStepStakePoolRecord(
   input: CreateStepStakePoolInput & {
     creatorDisplayName?: string;
     autoJoinCreator?: boolean;
     creatorSessionDelegate?: string | null;
   }
-): StepStakePool {
+): Promise<StepStakePool> {
   seedStarterStepStakePools();
   const id = `step-stake-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const nowSec = Math.floor(Date.now() / 1000);
@@ -417,18 +415,18 @@ export function createStepStakePoolRecord(
     createdAt: nowIso,
   };
 
-  memoryStepStakePools.set(pool.id, pool);
+  await persistStepStakePool(pool);
   return pool;
 }
 
-export function joinStepStakePoolRecord(params: {
+export async function joinStepStakePoolRecord(params: {
   poolId: string;
   walletPubkey: string;
   displayName?: string;
   stakeTxSignature: string;
   sessionDelegatePubkey?: string | null;
-}): StepStakePool | null {
-  const pool = getStepStakePoolById(params.poolId);
+}): Promise<StepStakePool | null> {
+  const pool = await getStepStakePoolById(params.poolId);
   if (!pool) return null;
 
   if (pool.visibility === 'solo' && params.walletPubkey !== pool.creatorPubkey) {
@@ -439,6 +437,7 @@ export function joinStepStakePoolRecord(params: {
   if (existing) {
     if (params.sessionDelegatePubkey) {
       existing.sessionDelegatePubkey = params.sessionDelegatePubkey;
+      await persistStepStakePool(pool);
     }
     return pool;
   }
@@ -463,10 +462,11 @@ export function joinStepStakePoolRecord(params: {
   pool.participants.push(participant);
   pool.totalParticipants += 1;
   pool.activeParticipants += 1;
+  await persistStepStakePool(pool);
   return pool;
 }
 
-export function recordStepStakeDailyCheckin(params: {
+export async function recordStepStakeDailyCheckin(params: {
   poolId: string;
   walletPubkey: string;
   dayIndex: number;
@@ -475,8 +475,8 @@ export function recordStepStakeDailyCheckin(params: {
   txSignature: string;
   onchainMode: 'anchor-cpi' | 'devnet-spl-memo';
   signedBySessionDelegate?: boolean;
-}): { pool: StepStakePool; receipt: StepStakeCheckinReceipt } {
-  const pool = getStepStakePoolById(params.poolId);
+}): Promise<{ pool: StepStakePool; receipt: StepStakeCheckinReceipt }> {
+  const pool = await getStepStakePoolById(params.poolId);
   if (!pool) {
     throw new Error('Accountability pool not found.');
   }
@@ -520,16 +520,17 @@ export function recordStepStakeDailyCheckin(params: {
   };
 
   pool.checkins.unshift(receipt);
+  await persistStepStakePool(pool);
   return { pool, receipt };
 }
 
-export function markStepStakeQuitterSlashed(params: {
+export async function markStepStakeQuitterSlashed(params: {
   poolId: string;
   targetWalletPubkey: string;
   dayIndex: number;
   slashTxSignature: string;
-}): StepStakePool {
-  const pool = getStepStakePoolById(params.poolId);
+}): Promise<StepStakePool> {
+  const pool = await getStepStakePoolById(params.poolId);
   if (!pool) {
     throw new Error('Accountability pool not found.');
   }
@@ -554,14 +555,15 @@ export function markStepStakeQuitterSlashed(params: {
   participant.slashTxSignature = params.slashTxSignature;
   pool.activeParticipants = Math.max(0, pool.activeParticipants - 1);
   pool.forfeitedVaultBalance = Number((pool.forfeitedVaultBalance + pool.stakeAmount).toFixed(2));
+  await persistStepStakePool(pool);
   return pool;
 }
 
-export function computeStepStakeClaimQuote(params: {
+export async function computeStepStakeClaimQuote(params: {
   poolId: string;
   walletPubkey: string;
   requestedDayIndex?: number;
-}): {
+}): Promise<{
   pool: StepStakePool;
   participant: StepStakeParticipant;
   dayIndex: number;
@@ -569,8 +571,8 @@ export function computeStepStakeClaimQuote(params: {
   bonusShare: number;
   payout: number;
   isFinalDay: boolean;
-} {
-  const pool = getStepStakePoolById(params.poolId);
+}> {
+  const pool = await getStepStakePoolById(params.poolId);
   if (!pool) {
     throw new Error('Accountability pool not found.');
   }
@@ -647,7 +649,7 @@ export function computeStepStakeClaimQuote(params: {
   };
 }
 
-export function settleAndClaimStepStakeRecord(params: {
+export async function settleAndClaimStepStakeRecord(params: {
   poolId: string;
   walletPubkey: string;
   claimTxSignature: string;
@@ -657,7 +659,7 @@ export function settleAndClaimStepStakeRecord(params: {
   payoutSolscanUrl?: string | null;
   payoutStatus: StepStakePayoutStatus;
   payoutDetail?: string;
-}): {
+}): Promise<{
   pool: StepStakePool;
   dayIndex: number;
   principalAmount: number;
@@ -665,8 +667,8 @@ export function settleAndClaimStepStakeRecord(params: {
   payout: number;
   isFinalDay: boolean;
   claimReceipt: StepStakeDailyClaimReceipt;
-} {
-  const quote = computeStepStakeClaimQuote({
+}> {
+  const quote = await computeStepStakeClaimQuote({
     poolId: params.poolId,
     walletPubkey: params.walletPubkey,
     requestedDayIndex: params.dayIndex,
@@ -704,6 +706,8 @@ export function settleAndClaimStepStakeRecord(params: {
   if (participant.claimedDays.length >= pool.durationDays) {
     participant.hasClaimed = true;
   }
+
+  await persistStepStakePool(pool);
 
   return {
     pool,

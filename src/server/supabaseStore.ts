@@ -7,6 +7,7 @@ import {
   markSupabaseKeyRejected,
   type SupabaseClientMode,
 } from './supabaseClient.ts';
+import { loadDiskSection, saveDiskSection } from './sharedDiskPersistence.ts';
 
 export type PoolTokenSymbol = 'USDC' | 'SKR';
 
@@ -176,402 +177,77 @@ export function isSupabaseActive(): boolean {
   return getSupabase() !== null;
 }
 
-// Seeded fallback store so web squads, Blinks, and live activity feed work immediately
-// before SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are added in Settings > Secrets.
+// Shared server-side fallback store backed by `.actake-data/pools.json`
+// so real user-created pools, participants, and check-ins persist across restarts
+// even before supabase/schema.sql tables are created (zero fake demo pools).
 const memoryPools = new Map<string, StoredPool>();
 const memoryParticipants = new Map<string, StoredParticipant[]>();
 const memoryCheckins: StoredCheckin[] = [];
 const memoryTreasuryLedger: StoredTreasuryLedgerEntry[] = [];
 
-function seedMemoryStore() {
-  if (memoryPools.size > 0) return;
+interface DiskPoolsSnapshot {
+  pools: StoredPool[];
+  participants: Record<string, StoredParticipant[]>;
+  checkins: StoredCheckin[];
+  treasuryLedger: StoredTreasuryLedgerEntry[];
+}
 
-  const now = Date.now();
-  const seedPools: StoredPool[] = [
-    {
-      id: 'squad-7am-club',
-      poolPubkey: '7AMWakeClubPDA9x4k2mPq8vN1rT6wL3cF5bH2jY9uE',
-      poolNumericId: 101,
-      creatorPubkey: 'Seeker1111111111111111111111111111111111111',
-      title: '7AM Campus Wake Club',
-      categoryId: 'morning_wakeup',
-      environmentHint: 'Bathroom sink, toothbrush, mug, or bright hallway away from bed',
-      tokenSymbol: 'USDC',
-      mint: USDC_MINT,
-      poolType: 1,
-      stakeAmount: 10,
-      totalDays: 7,
-      alarmHour: 7,
-      alarmMinute: 0,
-      dailyWindowDurationSec: 900,
-      targetLat: null,
-      targetLng: null,
-      radiusMeters: 150,
-      totalStaked: 185,
-      participantCount: 45,
-      totalSuccessfulCheckins: 168,
-      slashedPotAvailable: 30,
-      isSettled: false,
-      createdAt: new Date(now - 5 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'squad-skr-builders',
-      poolPubkey: '6AMBuildersSKRPDA3z8nK2pL7vR4wQ9mB6cT1xH5dF',
-      poolNumericId: 102,
-      creatorPubkey: 'Builder111111111111111111111111111111111111',
-      title: 'Solana Builders 6AM SKR',
-      categoryId: 'gym_fitness',
-      environmentHint: 'Gym dumbbell, coffee mug, open notebook, or running sneakers',
-      tokenSymbol: 'SKR',
-      mint: SKR_MINT,
-      poolType: 1,
-      stakeAmount: 25,
-      totalDays: 14,
-      alarmHour: 6,
-      alarmMinute: 0,
-      dailyWindowDurationSec: 900,
-      targetLat: null,
-      targetLng: null,
-      radiusMeters: 150,
-      totalStaked: 475,
-      participantCount: 19,
-      totalSuccessfulCheckins: 142,
-      slashedPotAvailable: 50,
-      isSettled: false,
-      createdAt: new Date(now - 3 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'hunt-stadium-run',
-      poolPubkey: '630AMStadiumGeoPDA8k1pM4nV9xQ2cR7wL5bT3yF6j',
-      poolNumericId: 201,
-      creatorPubkey: 'Runner1111111111111111111111111111111111111',
-      title: '6:30 AM Stadium Run Geo-Hunt',
-      categoryId: 'outdoors_grass',
-      environmentHint: 'Running shoe, stadium track, outdoor foliage, or hydration bottle',
-      tokenSymbol: 'USDC',
-      mint: USDC_MINT,
-      poolType: 2,
-      stakeAmount: 15,
-      totalDays: 7,
-      alarmHour: 6,
-      alarmMinute: 30,
-      dailyWindowDurationSec: 1200,
-      targetLat: 37.7749,
-      targetLng: -122.4194,
-      radiusMeters: 150,
-      totalStaked: 250,
-      participantCount: 42,
-      totalSuccessfulCheckins: 94,
-      slashedPotAvailable: 45,
-      isSettled: false,
-      createdAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-  ];
+const LEGACY_DEMO_POOL_IDS = new Set<string>([
+  'squad-7am-club',
+  'squad-skr-builders',
+  'hunt-stadium-run',
+]);
 
-  for (const p of seedPools) {
-    memoryPools.set(p.id, p);
+let diskPoolsHydrated = false;
+
+function persistPoolsToDisk(): void {
+  const participantsRecord: Record<string, StoredParticipant[]> = {};
+  for (const [poolId, list] of memoryParticipants.entries()) {
+    participantsRecord[poolId] = list;
   }
+  saveDiskSection<DiskPoolsSnapshot>('pools', {
+    pools: Array.from(memoryPools.values()),
+    participants: participantsRecord,
+    checkins: memoryCheckins.slice(0, 200),
+    treasuryLedger: memoryTreasuryLedger.slice(0, 200),
+  });
+}
 
-  memoryParticipants.set('squad-7am-club', [
-    {
-      id: 'part-sarah',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Sarah4zGymPool8k2mPq8vN1rT6wL3cF5bH2jY9uE',
-      displayName: 'Sarah',
-      stakedAmount: 10,
-      checkinsCompleted: 7,
-      checkinBitmap: 0b1111111,
-      streakDays: 32,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '3kSarahJoin7AMClubDevnetSig88y9p1',
-      joinedAt: new Date(now - 5 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-alex',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Alex9xK2mPq8vN1rT6wL3cF5bH2jY9uE7AMWakeClub',
-      displayName: 'Alex',
-      stakedAmount: 10,
-      checkinsCompleted: 6,
-      checkinBitmap: 0b111111,
-      streakDays: 14,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '5vAlexJoin7AMClubDevnetSig99x4m2',
-      joinedAt: new Date(now - 5 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-priya',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Priya8mN4vP2qW7rL9xT1cB5dF6hJ3kS8uY2wE4mK2',
-      displayName: 'Priya',
-      stakedAmount: 10,
-      checkinsCompleted: 6,
-      checkinBitmap: 0b111111,
-      streakDays: 11,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '4pPriyaJoin7AMClubDevnetSig61c3d9',
-      joinedAt: new Date(now - 5 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-devon',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Devon3qW9rT5vN2pL8mK4xC6bH1jF7yU9sE3aD8vP1',
-      displayName: 'Devon',
-      stakedAmount: 10,
-      checkinsCompleted: 5,
-      checkinBitmap: 0b11111,
-      streakDays: 5,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '7dDevonJoin7AMClubDevnetSig42e8r1',
-      joinedAt: new Date(now - 4 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-marcus',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Marcus2yMissPool3q9nK2pL7vR4wQ9mB6cT1xH5dF',
-      displayName: 'Marcus',
-      stakedAmount: 10,
-      checkinsCompleted: 3,
-      checkinBitmap: 0b0000111,
-      streakDays: 0,
-      isSlashed: true,
-      hasClaimed: false,
-      joinedTxSignature: '2yMarcusJoin7AMClubDevnetSig5b8f',
-      joinedAt: new Date(now - 4 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-kyle',
-      poolId: 'squad-7am-club',
-      userPubkey: 'Kyle7rT9mP4vN2qW8xL3cF5bH1jY6uE4dS9aK2rT9',
-      displayName: 'Kyle',
-      stakedAmount: 10,
-      checkinsCompleted: 2,
-      checkinBitmap: 0b0000011,
-      streakDays: 0,
-      isSlashed: true,
-      hasClaimed: false,
-      joinedTxSignature: '9kKyleJoin7AMClubDevnetSig12a9z4',
-      joinedAt: new Date(now - 3 * 86_400_000).toISOString(),
-    },
-  ]);
+function seedMemoryStore(): void {
+  if (diskPoolsHydrated) return;
+  diskPoolsHydrated = true;
 
-  memoryParticipants.set('squad-skr-builders', [
-    {
-      id: 'part-nina',
-      poolId: 'squad-skr-builders',
-      userPubkey: 'Nina6zSkrBuilder9c4d11m2nK8vJ7xQ2wR4pL5tH',
-      displayName: 'Nina',
-      stakedAmount: 25,
-      checkinsCompleted: 13,
-      checkinBitmap: 0b1111111111111,
-      streakDays: 21,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '6zNinaJoinSkrPoolSig9c4d11m2nK8vJ',
-      joinedAt: new Date(now - 3 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-tomas',
-      poolId: 'squad-skr-builders',
-      userPubkey: 'Tomas8kL4mP9vN2qW7rT1cB5dF6hJ3xS8uY2wE8kL4',
-      displayName: 'Tomas',
-      stakedAmount: 25,
-      checkinsCompleted: 12,
-      checkinBitmap: 0b111111111111,
-      streakDays: 18,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '8tTomasJoinSkrPoolSig7b2e44p9mK1wQ',
-      joinedAt: new Date(now - 3 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-hana',
-      poolId: 'squad-skr-builders',
-      userPubkey: 'Hana3xW9rT5vN2pL8mK4qC6bH1jF7yU9sE3aD3xW9',
-      displayName: 'Hana',
-      stakedAmount: 25,
-      checkinsCompleted: 11,
-      checkinBitmap: 0b11111111111,
-      streakDays: 12,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '3hHanaJoinSkrPoolSig5n8d22k4vR9yP',
-      joinedAt: new Date(now - 3 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-omar',
-      poolId: 'squad-skr-builders',
-      userPubkey: 'Omar7qR2mP4vN9wT1cB5dF6hJ3kS8uY2xL4aK7qR2',
-      displayName: 'Omar',
-      stakedAmount: 25,
-      checkinsCompleted: 10,
-      checkinBitmap: 0b1111111111,
-      streakDays: 10,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '7oOmarJoinSkrPoolSig2m6f88c3pL5tN',
-      joinedAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-jules',
-      poolId: 'squad-skr-builders',
-      userPubkey: 'Jules1nV8qW4rT7mP2xL9cB5dF6hJ3kS8uY2aK1nV8',
-      displayName: 'Jules',
-      stakedAmount: 25,
-      checkinsCompleted: 6,
-      checkinBitmap: 0b000000111111,
-      streakDays: 0,
-      isSlashed: true,
-      hasClaimed: false,
-      joinedTxSignature: '1jJulesJoinSkrPoolSig4v9c11r8nM2xD',
-      joinedAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-  ]);
+  const saved = loadDiskSection<DiskPoolsSnapshot | null>('pools', null);
+  if (!saved) return;
 
-  memoryParticipants.set('hunt-stadium-run', [
-    {
-      id: 'part-elena',
-      poolId: 'hunt-stadium-run',
-      userPubkey: 'Elena5vR2mP9nK4qW7xL1cB5dF6hJ3kS8uY2aK5vR2',
-      displayName: 'Elena',
-      stakedAmount: 15,
-      checkinsCompleted: 7,
-      checkinBitmap: 0b1111111,
-      streakDays: 19,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '5eElenaJoinStadiumSig8n2k44r9pM1vL',
-      joinedAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-mateo',
-      poolId: 'hunt-stadium-run',
-      userPubkey: 'Mateo9cF4mP2vN7qW1rT8xL3bH5jY6uE4dS9aK9cF4',
-      displayName: 'Mateo',
-      stakedAmount: 15,
-      checkinsCompleted: 6,
-      checkinBitmap: 0b111111,
-      streakDays: 9,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: '9mMateoJoinStadiumSig3k7d11v2nR8yP',
-      joinedAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'part-sam',
-      poolId: 'hunt-stadium-run',
-      userPubkey: 'Sam2wQ8rT4vN9mP1xL6cB5dF3hJ7kS8uY2aK2wQ8',
-      displayName: 'Sam',
-      stakedAmount: 15,
-      checkinsCompleted: 2,
-      checkinBitmap: 0b0000011,
-      streakDays: 0,
-      isSlashed: true,
-      hasClaimed: false,
-      joinedTxSignature: '2sSamJoinStadiumSig6p4f99m1cL8tN',
-      joinedAt: new Date(now - 2 * 86_400_000).toISOString(),
-    },
-  ]);
-
-  memoryCheckins.push(
-    {
-      id: 'feed-alex',
-      poolId: 'squad-7am-club',
-      poolTitle: '7AM Campus Wake Club',
-      tokenSymbol: 'USDC',
-      userPubkey: 'Alex9xK2mPq8vN1rT6wL3cF5bH2jY9uE7AMWakeClub',
-      memberName: 'Alex',
-      initials: 'AL',
-      dayIndex: 5,
-      missionType: 'ITEM_SNAP',
-      targetPrompt: 'Toothbrush Scanned',
-      verified: true,
-      confidence: 0.96,
-      reason: 'Real 3D toothbrush next to ceramic bathroom sink confirmed.',
-      proofHash: 'a94f82e1c30d7b54a8e910f24d18c765b4109f3e2d8c7a6b5f4e3d2c1b0a9f8e',
-      oracleSignature: '8d1f3a5c7e9b2d4f6a8c0e2a4b6d8f0c1e3a5b7d9f1a3c5e7b9d1f3a5c7e9b2d',
-      txSignature: '4xAlexCheckinEd25519Sig8a9c11k7mN2pQ',
-      status: 'verified',
-      likes: 8,
-      fires: 5,
-      streak: 14,
-      createdAt: new Date(now - 42 * 60_000).toISOString(),
-    },
-    {
-      id: 'feed-sarah',
-      poolId: 'squad-7am-club',
-      poolTitle: '7AM Campus Wake Club',
-      tokenSymbol: 'USDC',
-      userPubkey: 'Sarah4zGymPool8k2mPq8vN1rT6wL3cF5bH2jY9uE',
-      memberName: 'Sarah',
-      initials: 'SA',
-      dayIndex: 6,
-      missionType: 'ITEM_SNAP',
-      targetPrompt: 'Gym Dumbbell',
-      verified: true,
-      confidence: 0.94,
-      reason: 'Physical rubber hex dumbbell on gym floor with natural shadow depth.',
-      proofHash: 'b72c91d4e60a8f23b9d021e35c29a876c5210a4f3e9d8b7c6a5f4e3d2c1b0a9d',
-      oracleSignature: '4b6d8f0c1e3a5b7d9f1a3c5e7b9d1f3a5c7e9b2d8d1f3a5c7e9b2d4f6a8c0e2a',
-      txSignature: '2ySarahCheckinEd25519Sig5b8f22r9tV4xW',
-      status: 'verified',
-      likes: 11,
-      fires: 7,
-      streak: 32,
-      createdAt: new Date(now - 28 * 60_000).toISOString(),
-    },
-    {
-      id: 'feed-nina',
-      poolId: 'squad-skr-builders',
-      poolTitle: 'Solana Builders 6AM SKR',
-      tokenSymbol: 'SKR',
-      userPubkey: 'Nina6zSkrBuilder9c4d11m2nK8vJ7xQ2wR4pL5tH',
-      memberName: 'Nina',
-      initials: 'NI',
-      dayIndex: 10,
-      missionType: 'ITEM_SNAP',
-      targetPrompt: 'Coffee Mug Verified',
-      verified: true,
-      confidence: 0.97,
-      reason: 'Ceramic espresso mug on wooden desk in natural morning window light.',
-      proofHash: 'c83d02e5f71b9a34c0e132f46d30b987d6321b5a4f0e9c8d7b6a5f4e3d2c1b0e',
-      oracleSignature: '9f1a3c5e7b9d1f3a5c7e9b2d8d1f3a5c7e9b2d4f6a8c0e2a4b6d8f0c1e3a5b7d',
-      txSignature: '6zNinaCheckinSkrZeroFeeSig9c4d11m2nK8vJ',
-      status: 'verified',
-      likes: 6,
-      fires: 9,
-      streak: 21,
-      createdAt: new Date(now - 15 * 60_000).toISOString(),
-    },
-    {
-      id: 'feed-marcus',
-      poolId: 'squad-7am-club',
-      poolTitle: '7AM Campus Wake Club',
-      tokenSymbol: 'USDC',
-      userPubkey: 'Marcus2yMissPool3q9nK2pL7vR4wQ9mB6cT1xH5dF',
-      memberName: 'Marcus',
-      initials: 'MA',
-      dayIndex: 5,
-      missionType: 'ITEM_SNAP',
-      targetPrompt: 'No Photo Submitted',
-      verified: false,
-      confidence: 0,
-      reason: 'Missed 07:00 AM window. $10.00 USDC slashed into winners pot.',
-      proofHash: '',
-      oracleSignature: '',
-      txSignature: '',
-      status: 'missed',
-      slashedAmount: 10,
-      likes: 0,
-      fires: 0,
-      streak: 0,
-      createdAt: new Date(now - 12 * 60_000).toISOString(),
+  if (Array.isArray(saved.pools)) {
+    for (const p of saved.pools) {
+      if (p?.id && !LEGACY_DEMO_POOL_IDS.has(p.id)) {
+        memoryPools.set(p.id, p);
+      }
     }
-  );
+  }
+  if (saved.participants && typeof saved.participants === 'object') {
+    for (const [poolId, list] of Object.entries(saved.participants)) {
+      if (!LEGACY_DEMO_POOL_IDS.has(poolId) && Array.isArray(list)) {
+        memoryParticipants.set(poolId, list);
+      }
+    }
+  }
+  if (Array.isArray(saved.checkins)) {
+    for (const c of saved.checkins) {
+      if (c?.id && !LEGACY_DEMO_POOL_IDS.has(c.poolId)) {
+        memoryCheckins.push(c);
+      }
+    }
+  }
+  if (Array.isArray(saved.treasuryLedger)) {
+    for (const entry of saved.treasuryLedger) {
+      if (entry?.id) {
+        memoryTreasuryLedger.push(entry);
+      }
+    }
+  }
 }
 
 seedMemoryStore();
@@ -650,17 +326,53 @@ function mapCheckinRow(row: Record<string, unknown>): StoredCheckin {
   };
 }
 
+export const STARTER_POOL_IDS = new Set<string>([
+  'squad-7am-club',
+  'squad-skr-builders',
+  'hunt-stadium-run',
+]);
+
+export function isStarterPoolId(id: string): boolean {
+  return STARTER_POOL_IDS.has(id);
+}
+
+function sortPoolsUserFirst(pools: StoredPool[]): StoredPool[] {
+  return [...pools].sort((a, b) => {
+    const aStarter = isStarterPoolId(a.id) ? 1 : 0;
+    const bStarter = isStarterPoolId(b.id) ? 1 : 0;
+    if (aStarter !== bStarter) return aStarter - bStarter;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+}
+
 export async function listPools(poolType?: number): Promise<StoredPool[]> {
   const sb = getSupabase();
   if (sb) {
     try {
-      let query = sb.from('pools').select('*').order('created_at', { ascending: false }).limit(50);
+      let query = sb.from('pools').select('*').order('created_at', { ascending: false }).limit(80);
       if (poolType === 0 || poolType === 1 || poolType === 2) {
         query = query.eq('pool_type', poolType);
       }
       const { data, error } = await query;
       if (!error && data) {
-        return data.map((r) => mapPoolRow(r as Record<string, unknown>));
+        const merged = new Map<string, StoredPool>();
+        for (const row of data) {
+          const mapped = mapPoolRow(row as Record<string, unknown>);
+          merged.set(mapped.id, mapped);
+        }
+        // Blend in starter pools & any in-process memory pools not yet in Supabase
+        for (const mem of memoryPools.values()) {
+          if (
+            (poolType === 0 || poolType === 1 || poolType === 2) &&
+            mem.poolType !== poolType
+          ) {
+            continue;
+          }
+          if (!merged.has(mem.id)) {
+            merged.set(mem.id, mem);
+          }
+        }
+        return sortPoolsUserFirst(Array.from(merged.values()));
       }
       handleSupabaseQueryError('listPools', error);
     } catch (err) {
@@ -668,9 +380,7 @@ export async function listPools(poolType?: number): Promise<StoredPool[]> {
     }
   }
 
-  const all = Array.from(memoryPools.values()).sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-  );
+  const all = sortPoolsUserFirst(Array.from(memoryPools.values()));
   if (poolType === 0 || poolType === 1 || poolType === 2) {
     return all.filter((p) => p.poolType === poolType);
   }
@@ -754,6 +464,25 @@ export async function createPoolRecord(input: {
   const displayName =
     input.creatorName?.trim() || `${input.creatorPubkey.slice(0, 4)}...${input.creatorPubkey.slice(-4)}`;
 
+  const initialParticipant: StoredParticipant = {
+    id: crypto.randomUUID(),
+    poolId: pool.id,
+    userPubkey: input.creatorPubkey,
+    displayName,
+    stakedAmount: pool.stakeAmount,
+    checkinsCompleted: 0,
+    checkinBitmap: 0,
+    streakDays: 1,
+    isSlashed: false,
+    hasClaimed: false,
+    joinedTxSignature: input.joinedTxSignature,
+    joinedAt: nowIso,
+  };
+
+  memoryPools.set(pool.id, pool);
+  memoryParticipants.set(pool.id, [initialParticipant]);
+  persistPoolsToDisk();
+
   const sb = getSupabase();
   if (sb) {
     try {
@@ -804,23 +533,6 @@ export async function createPoolRecord(input: {
     }
   }
 
-  memoryPools.set(pool.id, pool);
-  memoryParticipants.set(pool.id, [
-    {
-      id: crypto.randomUUID(),
-      poolId: pool.id,
-      userPubkey: input.creatorPubkey,
-      displayName,
-      stakedAmount: pool.stakeAmount,
-      checkinsCompleted: 0,
-      checkinBitmap: 0,
-      streakDays: 1,
-      isSlashed: false,
-      hasClaimed: false,
-      joinedTxSignature: input.joinedTxSignature,
-      joinedAt: nowIso,
-    },
-  ]);
   return pool;
 }
 
@@ -872,15 +584,28 @@ export async function joinPoolRecord(
         .single();
 
       if (!insertErr && inserted) {
-        const nextTotal = Number((pool.totalStaked + pool.stakeAmount).toFixed(2));
-        const nextCount = pool.participantCount + 1;
+        const { count } = await sb
+          .from('participants')
+          .select('id', { count: 'exact', head: true })
+          .eq('pool_id', poolId);
+        const nextCount = typeof count === 'number' && count > 0 ? count : pool.participantCount + 1;
+        const nextTotal = Number((nextCount * pool.stakeAmount).toFixed(2));
         await sb
           .from('pools')
           .update({ total_staked: nextTotal, participant_count: nextCount })
           .eq('id', poolId);
+        const mappedParticipant = mapParticipantRow(inserted as Record<string, unknown>);
+        const updatedPool = { ...pool, totalStaked: nextTotal, participantCount: nextCount };
+        const memList = memoryParticipants.get(poolId) || [];
+        if (!memList.some((p) => p.userPubkey === input.userPubkey)) {
+          memList.unshift(mappedParticipant);
+          memoryParticipants.set(poolId, memList);
+        }
+        memoryPools.set(poolId, updatedPool);
+        persistPoolsToDisk();
         return {
-          pool: { ...pool, totalStaked: nextTotal, participantCount: nextCount },
-          participant: mapParticipantRow(inserted as Record<string, unknown>),
+          pool: updatedPool,
+          participant: mappedParticipant,
         };
       }
       handleSupabaseQueryError('joinPoolRecord', insertErr);
@@ -912,12 +637,14 @@ export async function joinPoolRecord(
   list.unshift(participant);
   memoryParticipants.set(poolId, list);
 
+  const nextCount = Math.max(list.length, pool.participantCount + 1);
   const updatedPool: StoredPool = {
     ...pool,
-    totalStaked: Number((pool.totalStaked + pool.stakeAmount).toFixed(2)),
-    participantCount: pool.participantCount + 1,
+    totalStaked: Number((nextCount * pool.stakeAmount).toFixed(2)),
+    participantCount: nextCount,
   };
   memoryPools.set(poolId, updatedPool);
+  persistPoolsToDisk();
 
   return { pool: updatedPool, participant };
 }
@@ -1015,8 +742,8 @@ export async function recordVerifiedCheckin(input: {
 
   const checkin: StoredCheckin = {
     id: crypto.randomUUID(),
-    poolId: pool ? pool.id : 'squad-7am-club',
-    poolTitle: pool?.title || '7AM Campus Wake Club',
+    poolId: pool ? pool.id : input.poolId,
+    poolTitle: pool?.title || 'Actake Pool',
     tokenSymbol: pool?.tokenSymbol || 'USDC',
     userPubkey: input.userPubkey,
     memberName: cleanName,
@@ -1091,6 +818,7 @@ export async function recordVerifiedCheckin(input: {
       totalSuccessfulCheckins: pool.totalSuccessfulCheckins + 1,
     });
   }
+  persistPoolsToDisk();
   return checkin;
 }
 
@@ -1125,6 +853,7 @@ export async function reactToCheckin(
   if (!found) return null;
   if (kind === 'like') found.likes += 1;
   else found.fires += 1;
+  persistPoolsToDisk();
   return { likes: found.likes, fires: found.fires };
 }
 
@@ -1740,6 +1469,7 @@ export async function recordPersonalSlash(input: {
     memPool.slashedPotAvailable = Number((memPool.slashedPotAvailable + treasuryAmount).toFixed(2));
     if (memPool.poolType === 0 && totalDays === 1) memPool.isSettled = true;
   }
+  persistPoolsToDisk();
 
   return {
     entry,
@@ -1923,6 +1653,62 @@ export async function getAllContestantPoolRecords(): Promise<{
       (a, b) => Date.parse(b.settledAt) - Date.parse(a.settledAt)
     ),
   };
+}
+
+export async function listPoolsForMember(memberPubkey: string): Promise<StoredPool[]> {
+  const cleanPubkey = memberPubkey.trim();
+  if (!cleanPubkey) return [];
+
+  const allPools = (await listPools()).filter((p) => !isStarterPoolId(p.id));
+  const poolById = new Map(allPools.map((p) => [p.id, p]));
+  const matchedPoolIds = new Set<string>();
+
+  for (const pool of allPools) {
+    if (pool.creatorPubkey === cleanPubkey) {
+      matchedPoolIds.add(pool.id);
+    }
+  }
+
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('participants')
+        .select('pool_id, is_slashed')
+        .eq('user_pubkey', cleanPubkey)
+        .limit(200);
+      if (!error && Array.isArray(data)) {
+        for (const row of data) {
+          const rec = row as Record<string, unknown>;
+          const pid = String(rec.pool_id ?? '');
+          const slashed = Boolean(rec.is_slashed);
+          if (pid && !slashed && poolById.has(pid)) {
+            matchedPoolIds.add(pid);
+          }
+        }
+      } else if (error) {
+        handleSupabaseQueryError('listPoolsForMember', error);
+      }
+    } catch (err) {
+      handleSupabaseQueryError(
+        'listPoolsForMember',
+        err instanceof Error ? { message: err.message } : { message: String(err) }
+      );
+    }
+  }
+
+  for (const [poolId, list] of memoryParticipants.entries()) {
+    if (
+      poolById.has(poolId) &&
+      list.some((p) => p.userPubkey === cleanPubkey && !p.isSlashed)
+    ) {
+      matchedPoolIds.add(poolId);
+    }
+  }
+
+  return Array.from(matchedPoolIds)
+    .map((id) => poolById.get(id))
+    .filter((p): p is StoredPool => Boolean(p));
 }
 
 

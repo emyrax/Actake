@@ -29,9 +29,20 @@ import {
 } from '../types';
 import {
   createScopedEphemeralSessionKey,
+  deriveStepStakePdas,
   executeCreateChallengePoolTx,
 } from '../walletClient';
 import { syncEphemeralSessionKeyToNative } from '../trackers/stepsTracker';
+import { useActakePollar } from '../../../context/ActakePollarProvider';
+import {
+  buildDevnetSolscanTxUrl,
+  CONFIGURED_CLIENT_ESCROW_WALLET,
+  fetchDevnetTelemetry,
+  fetchLiveSolPrice,
+  resolveDirectTransferPlan,
+  resolveStakeDepositDestination,
+} from '../../../solana/actakeEscrow';
+import { buildPollarDirectPaymentParams } from '../../../solana/pollarBridge';
 
 interface CreatePoolModalProps {
   open: boolean;
@@ -55,6 +66,7 @@ export const CreatePoolModal: React.FC<CreatePoolModalProps> = ({
   onClose,
   onPoolCreated,
 }) => {
+  const pollar = useActakePollar();
   const [visibility, setVisibility] = useState<StepStakeVisibility>(initialVisibility);
   const [category, setCategory] = useState<AccountabilityTrackCategory>(0);
   const [title, setTitle] = useState('Morning 8,000 Steps Sprint');
@@ -174,58 +186,180 @@ export const CreatePoolModal: React.FC<CreatePoolModalProps> = ({
         });
       }
 
-      const txRes = await executeCreateChallengePoolTx({
-        wallet,
-        poolNumericId,
-        category,
-        visibility,
-        tokenSymbol,
-        stakeAmount,
-        targetMetric,
-        durationDays: clampedDays,
-        skrMultiplierBps,
-        title: trimmedTitle,
-        escrowWallet,
-        treasuryWallet,
-        autoJoinCreator: true,
-        sessionDelegatePubkey: delegatePubkey,
-      });
+      const usePollarCustodial =
+        wallet.connectionKind === 'pollar' && wallet.pollarCustody !== 'external';
+      const paidVia: 'pollar' | 'solana-tx' = usePollarCustodial ? 'pollar' : 'solana-tx';
 
-      const resp = await fetch('/api/step-stake/pools', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: trimmedTitle,
-          visibility,
+      let txRes: {
+        signature: string;
+        solscanUrl: string;
+        poolPda: string;
+        vaultPda: string;
+        onchainMode: 'anchor-cpi' | 'devnet-spl-memo';
+      };
+
+      if (usePollarCustodial) {
+        if (!pollar.configured) {
+          throw new Error('Pollar API key is not configured for this deployment.');
+        }
+        if (!pollar.isAuthenticated) {
+          pollar.openLoginModal();
+          throw new Error('Complete the Pollar sign-in prompt and try creating the pool again.');
+        }
+        const { poolPda: poolPdaKey, vaultPda: vaultPdaKey } = await deriveStepStakePdas({
           creatorPubkey: wallet.publicKey,
-          creatorDisplayName: wallet.username
-            ? `@${wallet.username}`
-            : wallet.walletName || undefined,
+          poolNumericId,
+        });
+        const depositTarget = resolveStakeDepositDestination({
+          poolPda: vaultPdaKey.toBase58(),
+          runtimeEscrowWallet: escrowWallet || CONFIGURED_CLIENT_ESCROW_WALLET,
+        });
+        if (!depositTarget.safeForRealTokens) {
+          throw new Error(
+            'Set ACTAKE_ESCROW_WALLET (public Solana address) before creating a Track Pool.'
+          );
+        }
+        let usdcBalance = pollar.solanaBalances.usdc;
+        let solBalance = pollar.solanaBalances.sol;
+        let solPriceUsd: number | null = null;
+        try {
+          const live = await fetchDevnetTelemetry(wallet.publicKey);
+          if (usdcBalance === null) usdcBalance = live.usdcBalance;
+          if (solBalance === null) solBalance = live.solBalance;
+          solPriceUsd = live.solPriceUsd;
+        } catch {
+          const quote = await fetchLiveSolPrice();
+          solPriceUsd = quote.solPriceUsd;
+        }
+        const plan = resolveDirectTransferPlan({
+          token: tokenSymbol,
+          usdAmount: stakeAmount,
+          destination: depositTarget.destination,
+          usdcBalance,
+          solBalance,
+          solPriceUsd,
+          skipBalanceCheck: !pollar.solanaBalances.loaded && solBalance === null,
+        });
+        let outcome = await pollar.sendPayment(
+          buildPollarDirectPaymentParams({
+            destination: plan.destination,
+            asset: plan.asset,
+            baseUnits: plan.baseUnits,
+            lamports: plan.lamports,
+            mint: plan.mint,
+          })
+        );
+        if (outcome.status === 'error' && plan.asset === 'USDC') {
+          const solFallbackPlan = resolveDirectTransferPlan({
+            token: 'SKR',
+            usdAmount: stakeAmount,
+            destination: depositTarget.destination,
+            usdcBalance: 0,
+            solBalance,
+            solPriceUsd,
+            skipBalanceCheck: true,
+          });
+          const retryOutcome = await pollar.sendPayment(
+            buildPollarDirectPaymentParams({
+              destination: solFallbackPlan.destination,
+              asset: solFallbackPlan.asset,
+              baseUnits: solFallbackPlan.baseUnits,
+              lamports: solFallbackPlan.lamports,
+              mint: solFallbackPlan.mint,
+            })
+          );
+          if (retryOutcome.status !== 'error') {
+            outcome = retryOutcome;
+          }
+        }
+        if (outcome.status !== 'success' && outcome.status !== 'pending') {
+          throw new Error(
+            outcome.status === 'error'
+              ? outcome.message || 'Pollar stake transfer failed.'
+              : 'Pollar stake transfer was not confirmed on Devnet.'
+          );
+        }
+        void pollar.refreshWalletBalance();
+        txRes = {
+          signature: outcome.hash,
+          solscanUrl: buildDevnetSolscanTxUrl(outcome.hash),
+          poolPda: poolPdaKey.toBase58(),
+          vaultPda: vaultPdaKey.toBase58(),
+          onchainMode: 'devnet-spl-memo',
+        };
+      } else {
+        txRes = await executeCreateChallengePoolTx({
+          wallet,
+          poolNumericId,
           category,
+          visibility,
           tokenSymbol,
           stakeAmount,
           targetMetric,
           durationDays: clampedDays,
           skrMultiplierBps,
-          gymLocationName: category === 1 ? gymLocationName.trim() || 'Target Gym' : null,
-          gymLat: parsedLat,
-          gymLng: parsedLng,
-          poolNumericId,
-          poolPda: txRes.poolPda,
-          vaultPda: txRes.vaultPda,
-          createTxSignature: txRes.signature,
-          onchainMode: txRes.onchainMode,
+          title: trimmedTitle,
+          escrowWallet,
+          treasuryWallet,
           autoJoinCreator: true,
-          creatorSessionDelegate: delegatePubkey,
-        }),
-      });
-
-      const data = (await resp.json()) as { pool?: StepStakePool; error?: string };
-      if (!resp.ok || !data.pool) {
-        throw new Error(data.error || 'Pool creation transaction succeeded, but sync failed.');
+          sessionDelegatePubkey: delegatePubkey,
+        });
       }
 
-      onPoolCreated(data.pool, txRes.solscanUrl, txRes.signature);
+      let createdPool: StepStakePool | null = null;
+      let lastError = 'Pool creation transaction succeeded, but sync failed.';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const resp = await fetch('/api/step-stake/pools', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: trimmedTitle,
+            visibility,
+            creatorPubkey: wallet.publicKey,
+            creatorDisplayName: wallet.username
+              ? `@${wallet.username}`
+              : wallet.walletName || undefined,
+            category,
+            tokenSymbol,
+            stakeAmount,
+            targetMetric,
+            durationDays: clampedDays,
+            skrMultiplierBps,
+            gymLocationName: category === 1 ? gymLocationName.trim() || 'Target Gym' : null,
+            gymLat: parsedLat,
+            gymLng: parsedLng,
+            poolNumericId,
+            poolPda: txRes.poolPda,
+            vaultPda: txRes.vaultPda,
+            createTxSignature: txRes.signature,
+            paidVia,
+            onchainMode: txRes.onchainMode,
+            autoJoinCreator: true,
+            creatorSessionDelegate: delegatePubkey,
+          }),
+        });
+
+        const data = (await resp.json().catch(() => ({}))) as {
+          pool?: StepStakePool;
+          error?: string;
+        };
+        if (resp.ok && data.pool) {
+          createdPool = data.pool;
+          break;
+        }
+        lastError = data.error || lastError;
+        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        break;
+      }
+
+      if (!createdPool) {
+        throw new Error(lastError);
+      }
+
+      onPoolCreated(createdPool, txRes.solscanUrl, txRes.signature);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create accountability pool.');

@@ -34,15 +34,54 @@
 </p>
 
 <p>
-  <a href="#-pitch-deck--why-actake"><strong>Pitch Deck</strong></a> ·
-  <a href="#-geodrops-ar-scavenger-hunts--brand-ar-3d-studio"><strong>GeoDrops AR &amp; 3D Studio</strong></a> ·
-  <a href="#-for-brands--communities--launch-ar-hunts--activations-on-actake"><strong>For Brands &amp; Communities</strong></a> ·
+  <a href="#-dev3pack-hackathon-submission-checklist"><strong>Hackathon Checklist</strong></a> ·
+  <a href="#-native-android-apk-kotlin--jetpack-compose"><strong>Native Android APK</strong></a> ·
   <a href="#-solana-smart-contract--solscan-verification"><strong>Smart Contract</strong></a> ·
-  <a href="#-visual-tour"><strong>Visual Tour</strong></a> ·
+  <a href="#-geodrops-ar-scavenger-hunts--brand-ar-3d-studio"><strong>GeoDrops AR</strong></a> ·
   <a href="#-quick-start--deployment"><strong>Quick Start</strong></a>
 </p>
 
 </div>
+
+---
+
+## 🏆 Dev3Pack Hackathon Submission Checklist
+
+| Requirement | Status | Reference in This Repository |
+| :--- | :---: | :--- |
+| **Project Name & Description** | ✅ Ready | **Actake** — Solana Mobile social accountability, AI-verified habit staking & real-world AR GeoDrops. |
+| **Functional Android APK** | ✅ Ready | Standalone native Kotlin + Jetpack Compose project in [`android-app/`](./android-app/) + CI workflow [`.github/workflows/build-android-apk.yml`](./.github/workflows/build-android-apk.yml). |
+| **Solana Mobile Stack & MWA** | ✅ Ready | Native `com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7` (`Blockchain.Solana.Devnet`) in [`android-app/`](./android-app/) + web MWA/Seeker Connect in [`src/solana/`](./src/solana/). |
+| **Mobile-First (No PWA Wrapper)** | ✅ Ready | 100% native Jetpack Compose UI, CameraX live capture, Android `AlarmManager` loud alarms, FusedLocationProvider GPS, hardware compass, and native osmdroid maps. |
+| **Meaningful Solana Interaction** | ✅ Ready | On-chain Devnet habit stake escrow transactions, Ed25519-attested live check-ins, and geofenced GeoDrop reward claims verifiable on Solscan. |
+| **Solana dApp Store Submission** | ✅ Guide Included | Signed `arm64-v8a` release pipeline + Publisher Portal (`publish.solanamobile.com`) guide in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md). |
+| **Contract Deployment Addresses** | ✅ Documented | See [Solana Smart Contract & Solscan Verification](#-solana-smart-contract--solscan-verification) below (Devnet). |
+| **Public GitHub Repo + Setup** | ✅ Ready | Full Android APK & Web setup instructions in [Quick Start](#-quick-start--deployment). |
+| **Demo Video (<3m) & Live Link** | ✅ Ready | Live Web Demo: [`https://actake.vercel.app`](https://actake.vercel.app) · 2:45 Demo Script: [`docs/DEMO_VIDEO_SCRIPT.md`](./docs/DEMO_VIDEO_SCRIPT.md). |
+
+---
+
+## 📱 Native Android APK (Kotlin + Jetpack Compose)
+
+Actake ships a dedicated, standalone native Android application in [`android-app/`](./android-app/) — completely separate from the web app, with **zero WebViews and zero PWA wrappers**:
+
+- **Native MWA 2.0 (`SolanaMwaManager.kt`):** One-tap Devnet wallet sign-in and transaction signing with Solana Seeker Seed Vault, Solflare Mobile, Phantom, and Backpack, with encrypted session storage (`EncryptedSharedPreferences`).
+- **Habit Staking & Persistent Wake Alarms (`VaultScreen.kt`, `HabitAlarmScheduler.kt`):** Displays live Devnet SOL/USDC/SKR balances, lets users lock commitments via MWA, and schedules native Android `AlarmManager` wake alarms with looping alarm audio and haptics.
+- **Anti-Cheat Live CameraX Proof (`CameraProofScreen.kt`):** Generates a fresh randomized physical target, captures live camera frames directly via Android CameraX (no gallery upload), verifies through Actake's Gemini Vision & Ed25519 Oracle, silences the alarm, and signs the Devnet proof receipt.
+- **GeoDrops Map, GPS/Compass & AR Claim (`HuntsScreen.kt`, `LocationCompassManager.kt`):** Native OpenStreetMap geofences (`osmdroid`), strictly opt-in `FusedLocationProvider` high-accuracy GPS + magnetometer compass radar (plus Indoor Demo Mode for desk judging), and a native CameraX AR claim overlay.
+
+```bash
+# Build Debug APK locally (requires Android SDK 35 + JDK 17 + Gradle 8.10.2)
+cd android-app
+gradle assembleDebug
+
+# Build Signed arm64-v8a Release APK for Solana dApp Store
+cp keystore.properties.example keystore.properties
+# Fill in your release keystore credentials & deployed Devnet Program ID
+gradle assembleRelease
+```
+
+> Full release signing, GitHub Actions automated APK build, and `publish.solanamobile.com` submission steps are in [`docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md`](./docs/SOLANA_DAPP_STORE_AND_APK_GUIDE.md).
 
 ---
 
@@ -135,7 +174,7 @@ Actake's on-chain escrow logic lives in [`programs/actake_escrow/programs/actake
 | **Devnet USDC Mint** *(SPL Token)* | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` | [![View on Solscan](https://img.shields.io/badge/Solscan-USDC%20Mint-2775CA?style=flat-square&logo=solana&logoColor=white)](https://solscan.io/token/4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU?cluster=devnet) |
 | **Seeker SKR Mint** *(Token-2022)* | `SKR1111111111111111111111111111111111111111` | [![View on Solscan](https://img.shields.io/badge/Solscan-SKR%20Mint-F16A2E?style=flat-square&logo=solana&logoColor=white)](https://solscan.io/token/SKR1111111111111111111111111111111111111111?cluster=devnet) | [![Solana Explorer](https://img.shields.io/badge/Explorer-Devnet-9945FF?style=flat-square&logo=solana&logoColor=white)](https://explorer.solana.com/address/SKR1111111111111111111111111111111111111111?cluster=devnet) |
 
-> **💡 Custom Deployment Tip:** When you deploy your own instance of `programs/actake_escrow` via `anchor deploy --provider.cluster devnet`, set `VITE_ACTAKE_ESCROW_PROGRAM_ID=<YOUR_DEPLOYED_PROGRAM_ID>` in your environment variables. See [`programs/actake_escrow/DEPLOY_DEVNET.md`](./programs/actake_escrow/DEPLOY_DEVNET.md) for the 4-step deployment guide.
+> **💡 Custom Deployment Address:** Both the web app (`VITE_ACTAKE_ESCROW_PROGRAM_ID`) and the native Android app (`ACTAKE_ESCROW_PROGRAM_ID` in `android-app/keystore.properties` or GitHub Actions variables) support binding directly to your custom deployed Solana Devnet Anchor Program ID without modifying smart contract source code. Replace the default ID in the table above with your `anchor deploy --provider.cluster devnet` Program ID before final submission. See [`programs/actake_escrow/DEPLOY_DEVNET.md`](./programs/actake_escrow/DEPLOY_DEVNET.md).
 
 ### Smart Contract Instructions (`actake_escrow`)
 

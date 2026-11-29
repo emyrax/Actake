@@ -198,4 +198,48 @@ create policy "Public read geo_hunts" on public.geo_hunts for select using (true
 drop policy if exists "Public read hunt_participants" on public.hunt_participants;
 create policy "Public read hunt_participants" on public.hunt_participants for select using (true);
 
+-- 8. Track Pools (Steps, Gym, Deep Study — Solo private or Public Community on Explore)
+create table if not exists public.step_stake_pools (
+  id text primary key,
+  pool_numeric_id bigint not null default 1,
+  pool_pda text not null,
+  vault_pda text not null,
+  title text not null,
+  visibility text not null check (visibility in ('solo', 'community')) default 'solo',
+  creator_pubkey text not null,
+  category smallint not null check (category in (0, 1, 2)) default 0,
+  token_symbol text not null check (token_symbol in ('USDC', 'SKR')) default 'USDC',
+  mint text not null,
+  stake_amount numeric(14, 2) not null check (stake_amount > 0),
+  daily_principal numeric(14, 2) not null default 0,
+  target_metric integer not null check (target_metric > 0),
+  duration_days integer not null check (duration_days between 1 and 365) default 7,
+  start_timestamp_sec bigint not null,
+  skr_multiplier_bps integer not null default 10000,
+  gym_location_name text,
+  gym_lat double precision,
+  gym_lng double precision,
+  gym_radius_meters integer,
+  total_participants integer not null default 0,
+  active_participants integer not null default 0,
+  forfeited_vault_balance numeric(14, 2) not null default 0,
+  create_tx_signature text not null default '',
+  onchain_mode text not null check (onchain_mode in ('anchor-cpi', 'devnet-spl-memo')) default 'devnet-spl-memo',
+  participants jsonb not null default '[]'::jsonb,
+  checkins jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
 
+create index if not exists idx_step_stake_pools_visibility_created
+  on public.step_stake_pools (visibility, created_at desc);
+create index if not exists idx_step_stake_pools_creator
+  on public.step_stake_pools (creator_pubkey);
+
+alter table public.step_stake_pools enable row level security;
+
+-- Only Public Community Track Pools are publicly readable; private Solo pools stay hidden under RLS
+drop policy if exists "Public read community step_stake_pools" on public.step_stake_pools;
+create policy "Public read community step_stake_pools"
+  on public.step_stake_pools
+  for select
+  using (visibility = 'community');

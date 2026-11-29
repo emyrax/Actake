@@ -42,6 +42,7 @@ import { ChestModel } from './ChestModel';
 import { CompetingHuntersLayer } from './CompetingHuntersLayer';
 import { GeofenceMap } from './GeofenceMap';
 import { buildHuntUrl } from '../../solana/actakeEscrow';
+import { triggerHaptic } from '../../utils/haptics';
 
 export interface SignClaimTxResult {
   signature: string;
@@ -293,6 +294,7 @@ export const ARHuntViewport: React.FC<ARHuntViewportProps> = ({
 
       setClaimReceipt(confirmData);
       setArDockExpanded(true);
+      triggerHaptic('payout_claimed');
       onHuntUpdated(confirmData.hunt);
       onHuntClaimed?.(confirmData);
       onNotify(

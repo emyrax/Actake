@@ -36,6 +36,7 @@ export interface GeoDropsWorkspaceProps {
     claimMeta: VerifyGeoDropClaimResponse
   ) => Promise<SignClaimTxResult>;
   onHuntClaimed?: (receipt: ConfirmGeoDropClaimResponse) => void;
+  onHuntCreated?: (hunt: GeoHuntRecord) => void;
   onNotify: (tone: 'success' | 'info' | 'error', title: string, detail?: string) => void;
 }
 
@@ -58,6 +59,7 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   onFundHuntEscrow,
   onSignClaimTx,
   onHuntClaimed,
+  onHuntCreated,
   onNotify,
 }) => {
   const [hunts, setHunts] = useState<GeoHuntRecord[]>([]);
@@ -74,12 +76,6 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   // Optional directory distance sorting — strictly opt-in (NEVER runs on page load!)
   const [directoryCoords, setDirectoryCoords] = useState<GeoCoordinate | null>(null);
   const [locatingDirectory, setLocatingDirectory] = useState(false);
-
-  useEffect(() => {
-    if (initialHuntId) {
-      setActiveHuntId(initialHuntId);
-    }
-  }, [initialHuntId]);
 
   const setSyncedActiveHuntId = useCallback(
     (nextId: string | null) => {
@@ -109,6 +105,13 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
   useEffect(() => {
     void fetchHunts();
   }, [fetchHunts]);
+
+  useEffect(() => {
+    if (initialHuntId) {
+      setActiveHuntId(initialHuntId);
+      void fetchHunts();
+    }
+  }, [initialHuntId, fetchHunts]);
 
   const activeHunt = activeHuntId
     ? hunts.find((h) => h.id === activeHuntId) || null
@@ -192,10 +195,11 @@ const GeoDropsWorkspaceInner: React.FC<GeoDropsWorkspaceProps> = ({
     setHunts((prev) => [newHunt, ...prev.filter((h) => h.id !== newHunt.id)]);
     setCreateOpen(false);
     setSyncedActiveHuntId(newHunt.id);
+    onHuntCreated?.(newHunt);
     onNotify(
       'success',
       'GeoDrop Hunt Published!',
-      `${newHunt.title} (${newHunt.totalChests} chests × ${newHunt.rewardPerChest} ${newHunt.tokenSymbol}) is now live.`
+      `${newHunt.title} (${newHunt.totalChests} chests × ${newHunt.rewardPerChest} ${newHunt.tokenSymbol}) is now live on Explore.`
     );
   };
 

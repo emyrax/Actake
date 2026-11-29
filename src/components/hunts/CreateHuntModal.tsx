@@ -31,6 +31,7 @@ export interface FundHuntEscrowResult {
   settledAsset: 'USDC' | 'SOL';
   settledAmount: number;
   broadcastedOnChain: boolean;
+  paidVia?: 'pollar' | 'solana-tx';
 }
 
 interface CreateHuntModalProps {
@@ -217,34 +218,53 @@ export const CreateHuntModal: React.FC<CreateHuntModalProps> = ({
         landmarkName: landmarkName.trim(),
       });
 
-      const resp = await fetch('/api/hunts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: title.trim(),
-          landmarkName: landmarkName.trim(),
-          loreHint: loreHint.trim(),
-          creatorWallet: walletPubkey,
-          huntEscrowPubkey: escrowResult.escrowWallet,
-          fundingTxSignature: escrowResult.signature,
-          tokenSymbol,
-          totalPoolAmount,
-          totalChests,
-          targetLat: targetPin.lat,
-          targetLng: targetPin.lng,
-          radiusMeters,
-          geofencePolygon: polygonPoints.length >= 3 ? polygonPoints : null,
-          arAsset,
-          isPublic: true,
-        }),
-      });
+      let createdHunt: GeoHuntRecord | null = null;
+      let lastError = 'Failed to publish GeoDrop hunt metadata.';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const resp = await fetch('/api/hunts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: title.trim(),
+            landmarkName: landmarkName.trim(),
+            loreHint: loreHint.trim(),
+            creatorWallet: walletPubkey,
+            huntEscrowPubkey: escrowResult.escrowWallet,
+            fundingTxSignature: escrowResult.signature,
+            paidVia: escrowResult.paidVia,
+            tokenSymbol,
+            totalPoolAmount,
+            totalChests,
+            targetLat: targetPin.lat,
+            targetLng: targetPin.lng,
+            radiusMeters,
+            geofencePolygon: polygonPoints.length >= 3 ? polygonPoints : null,
+            arAsset,
+            isPublic: true,
+          }),
+        });
 
-      const data = (await resp.json()) as { hunt?: GeoHuntRecord; error?: string };
-      if (!resp.ok || !data.hunt) {
-        throw new Error(data.error || 'Failed to publish GeoDrop hunt metadata.');
+        const data = (await resp.json().catch(() => ({}))) as {
+          hunt?: GeoHuntRecord;
+          error?: string;
+        };
+        if (resp.ok && data.hunt) {
+          createdHunt = data.hunt;
+          break;
+        }
+        lastError = data.error || lastError;
+        if (attempt < 2 && /not found on Solana Devnet|indexing|not confirmed/i.test(lastError)) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        break;
       }
 
-      onCreated(data.hunt);
+      if (!createdHunt) {
+        throw new Error(lastError);
+      }
+
+      onCreated(createdHunt);
     } catch (err) {
       setSubmitError(
         err instanceof Error ? err.message : 'Unable to fund and publish GeoDrop hunt.'

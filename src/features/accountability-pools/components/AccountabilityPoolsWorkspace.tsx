@@ -30,6 +30,7 @@ interface AccountabilityPoolsWorkspaceProps {
   initialPoolId?: string | null;
   initialCreateVisibility?: StepStakeVisibility | null;
   onClearInitialSelection?: () => void;
+  onPublicPoolCreated?: () => void;
 }
 
 type TrackFilter = 'all' | AccountabilityTrackCategory;
@@ -51,6 +52,7 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
   initialPoolId = null,
   initialCreateVisibility = null,
   onClearInitialSelection,
+  onPublicPoolCreated,
 }) => {
   const [pools, setPools] = useState<StepStakePool[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,6 +60,7 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
   const [trackFilter, setTrackFilter] = useState<TrackFilter>('all');
   const [visibilityFilter, setVisibilityFilter] = useState<VisibilityFilter>('all');
   const [selectedPoolId, setSelectedPoolId] = useState<string | null>(initialPoolId);
+  const preferredPoolIdRef = React.useRef<string | null>(initialPoolId);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [createModalVisibility, setCreateModalVisibility] = useState<StepStakeVisibility>('solo');
   const [toast, setToast] = useState<StepStakeToastState | null>(null);
@@ -65,23 +68,6 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
   useEffect(() => {
     ensureStepStakeWalletReady();
   }, []);
-
-  useEffect(() => {
-    if (initialPoolId) {
-      setTrackFilter('all');
-      setVisibilityFilter('all');
-      setSelectedPoolId(initialPoolId);
-      onClearInitialSelection?.();
-    }
-  }, [initialPoolId, onClearInitialSelection]);
-
-  useEffect(() => {
-    if (initialCreateVisibility) {
-      setCreateModalVisibility(initialCreateVisibility);
-      setCreateModalOpen(true);
-      onClearInitialSelection?.();
-    }
-  }, [initialCreateVisibility, onClearInitialSelection]);
 
   const fetchPools = useCallback(async () => {
     setLoading(true);
@@ -95,9 +81,16 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
         throw new Error(data.error || 'Unable to load accountability pools.');
       }
       setPools(data.pools);
-      setSelectedPoolId((prev) =>
-        prev && data.pools!.some((p) => p.id === prev) ? prev : data.pools![0]?.id || null
-      );
+      setSelectedPoolId((prev) => {
+        const preferred = preferredPoolIdRef.current;
+        if (preferred && data.pools!.some((p) => p.id === preferred)) {
+          return preferred;
+        }
+        if (prev && data.pools!.some((p) => p.id === prev)) {
+          return prev;
+        }
+        return data.pools![0]?.id || null;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load accountability pools.');
     } finally {
@@ -108,6 +101,25 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
   useEffect(() => {
     void fetchPools();
   }, [fetchPools]);
+
+  useEffect(() => {
+    if (initialPoolId) {
+      preferredPoolIdRef.current = initialPoolId;
+      setTrackFilter('all');
+      setVisibilityFilter('all');
+      setSelectedPoolId(initialPoolId);
+      void fetchPools();
+      onClearInitialSelection?.();
+    }
+  }, [initialPoolId, onClearInitialSelection, fetchPools]);
+
+  useEffect(() => {
+    if (initialCreateVisibility) {
+      setCreateModalVisibility(initialCreateVisibility);
+      setCreateModalOpen(true);
+      onClearInitialSelection?.();
+    }
+  }, [initialCreateVisibility, onClearInitialSelection]);
 
   const soloCount = useMemo(
     () => pools.filter((p) => p.visibility === 'solo').length,
@@ -133,14 +145,22 @@ export const AccountabilityPoolsWorkspace: React.FC<AccountabilityPoolsWorkspace
 
   const handlePoolUpdated = (updated: StepStakePool) => {
     setPools((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    preferredPoolIdRef.current = updated.id;
     setSelectedPoolId(updated.id);
+    if (updated.visibility === 'community') {
+      onPublicPoolCreated?.();
+    }
   };
 
   const handlePoolCreated = (created: StepStakePool, solscanUrl: string, signature: string) => {
-    setPools((prev) => [created, ...prev]);
+    setPools((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
     setTrackFilter('all');
     setVisibilityFilter('all');
+    preferredPoolIdRef.current = created.id;
     setSelectedPoolId(created.id);
+    if (created.visibility === 'community') {
+      onPublicPoolCreated?.();
+    }
     setToast({
       title:
         created.visibility === 'community'

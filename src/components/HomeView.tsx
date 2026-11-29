@@ -1,20 +1,24 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
   ArrowLeftRight,
   ArrowUpRight,
+  BarChart3,
   BellRing,
   BookOpen,
   Camera,
   Check,
-  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Compass,
   Copy,
   Dumbbell,
   ExternalLink,
   Flame,
+  Footprints,
   Loader2,
   Lock,
   MapPin,
@@ -27,7 +31,6 @@ import {
   Sparkles,
   Sunrise,
   TrendingUp,
-  Users,
   Volume2,
   Wallet,
   X,
@@ -36,7 +39,6 @@ import {
 import {
   AlarmSettings,
   DevnetSyncState,
-  GlobalActivitySummary,
   HabitCategory,
   HistoryEntry,
   StakeCommitment,
@@ -44,6 +46,10 @@ import {
   TreasuryConfigSummary,
   WalletConnectionKind,
 } from '../types/actake';
+import {
+  ACCOUNTABILITY_TRACKS,
+  StepStakePool,
+} from '../features/accountability-pools/types';
 import { useActakePollar } from '../context/ActakePollarProvider';
 import {
   formatClockTime12h,
@@ -53,17 +59,15 @@ import {
 } from '../utils/timeUtils';
 import { ALARM_SOUNDS } from '../utils/alarmAudio';
 import { calculateDailyPayoutBreakdown } from '../utils/stakePayouts';
-import { buildSquadBlinkUrl } from '../solana/actakeEscrow';
+import {
+  buildDevnetExplorerTxUrl,
+  buildSquadBlinkUrl,
+  TOKEN_CONFIGS,
+} from '../solana/actakeEscrow';
 import geodropsArVisual from '../assets/images/geodrops_ar_hunt_visual_1795864407970.jpg';
 import { MascotDisplay } from './MascotDisplay';
 import { ScrollableCalendarStrip } from './ScrollableCalendarStrip';
-import {
-  ActivityPulseSkeleton,
-  ConfirmDialog,
-  EmptyState,
-  ErrorStateCard,
-  SparklineSvg,
-} from './UiPrimitives';
+import { ConfirmDialog, EmptyState, SparklineSvg } from './UiPrimitives';
 
 interface HomeViewProps {
   nowMs: number;
@@ -79,18 +83,17 @@ interface HomeViewProps {
   actPoints: number;
   alarmSettings: AlarmSettings;
   devnet: DevnetSyncState;
-  globalActivity: GlobalActivitySummary | null;
-  globalActivityLoading?: boolean;
-  globalActivityError?: string | null;
-  onRetryGlobalActivity?: () => void;
   onRefreshDevnet: () => void;
   onOpenMissions: () => void;
   onOpenHunts?: () => void;
+  onOpenStats: () => void;
+  onOpenTrackPool?: (poolId: string) => void;
+  onOpenSquadLobby?: (poolId: string) => void;
+  exploreRefreshKey?: number;
   onOpenAlarmSettings: () => void;
   onOpenPollarFund: () => void;
   onOpenWalletSheet: () => void;
   onTriggerTestAlarm: (stake: StakeCommitment) => void;
-  onOpenSquadLobby: (poolId: string) => void;
   onQuickCreateStake?: (params: {
     category: HabitCategory;
     amount: number;
@@ -110,6 +113,46 @@ interface HomeViewProps {
 }
 
 type TimeOfDayFilter = 'all' | 'morning' | 'midday' | 'afternoon';
+type DeadlinePoolKindFilter = 'all' | 'habit' | 'track';
+
+interface SyncedMemberHabitPool {
+  id: string;
+  poolPubkey: string;
+  title: string;
+  creatorPubkey: string;
+  categoryId: string;
+  environmentHint: string;
+  tokenSymbol: TokenType;
+  stakeAmount: number;
+  totalDays: number;
+  alarmHour: number;
+  alarmMinute: number;
+  participantCount: number;
+  createdAt?: string;
+}
+
+type UnifiedDeadlineEntry =
+  | {
+      kind: 'habit';
+      id: string;
+      stake: StakeCommitment;
+      nextTs: number;
+      remainingMs: number;
+      deadlineHour: number;
+      isSlashingOut: boolean;
+      syncedPoolId?: string;
+    }
+  | {
+      kind: 'track';
+      id: string;
+      pool: StepStakePool;
+      nextTs: number;
+      remainingMs: number;
+      deadlineHour: number;
+      currentDay: number;
+      completedToday: boolean;
+      isCreator: boolean;
+    };
 
 interface HomeQuickStakePreset {
   id: string;
@@ -181,18 +224,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   actPoints,
   alarmSettings,
   devnet,
-  globalActivity,
-  globalActivityLoading = false,
-  globalActivityError = null,
-  onRetryGlobalActivity,
   onRefreshDevnet,
   onOpenMissions,
   onOpenHunts,
+  onOpenStats,
+  onOpenTrackPool,
+  onOpenSquadLobby,
+  exploreRefreshKey = 0,
   onOpenAlarmSettings,
   onOpenPollarFund,
   onOpenWalletSheet,
   onTriggerTestAlarm,
-  onOpenSquadLobby,
   onQuickCreateStake,
   submittingStake = false,
   onClaimVerifiedStake,
@@ -204,6 +246,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const pollar = useActakePollar();
   const [timeFilter, setTimeFilter] = useState<TimeOfDayFilter>('all');
+  const [poolKindFilter, setPoolKindFilter] = useState<DeadlinePoolKindFilter>('all');
+  const [userTrackPools, setUserTrackPools] = useState<StepStakePool[]>([]);
+  const [syncedMemberHabitPools, setSyncedMemberHabitPools] = useState<SyncedMemberHabitPool[]>([]);
+  const [loadingSyncedPools, setLoadingSyncedPools] = useState<boolean>(false);
+  const [sharedTrackPoolId, setSharedTrackPoolId] = useState<string | null>(null);
   const [vaultModalMode, setVaultModalMode] = useState<'fund' | 'withdraw' | null>(null);
   const [copiedWalletAddr, setCopiedWalletAddr] = useState(false);
   const [sharedStakeId, setSharedStakeId] = useState<string | null>(null);
@@ -226,25 +273,208 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const slashTimersRef = useRef<Record<string, number>>({});
   const debitTimerRef = useRef<number | null>(null);
   const shareTimerRef = useRef<number | null>(null);
+  const trackShareTimerRef = useRef<number | null>(null);
+  const deadlineRailRef = useRef<HTMLDivElement | null>(null);
+  const railDragRef = useRef<{
+    isDown: boolean;
+    startX: number;
+    startScrollLeft: number;
+    moved: boolean;
+  }>({ isDown: false, startX: 0, startScrollLeft: 0, moved: false });
+  const [railScrollState, setRailScrollState] = useState<{
+    canLeft: boolean;
+    canRight: boolean;
+    activeIndex: number;
+  }>({ canLeft: false, canRight: false, activeIndex: 0 });
+
+  // Sync all personal & joined Track Pools + Public Habit Pools for this wallet
+  const fetchUserSyncedPools = useCallback(async () => {
+    if (!walletAddress) {
+      setUserTrackPools([]);
+      setSyncedMemberHabitPools([]);
+      return;
+    }
+    setLoadingSyncedPools(true);
+    try {
+      const [trackResp, habitResp] = await Promise.all([
+        fetch(`/api/step-stake/pools?viewer=${encodeURIComponent(walletAddress)}`),
+        fetch(`/api/pools?member=${encodeURIComponent(walletAddress)}`),
+      ]);
+      if (trackResp.ok) {
+        const trackData = (await trackResp.json()) as { pools?: StepStakePool[] };
+        if (Array.isArray(trackData.pools)) {
+          const mine = trackData.pools.filter(
+            (pool) =>
+              pool.creatorPubkey === walletAddress ||
+              pool.participants.some((p) => p.walletPubkey === walletAddress)
+          );
+          setUserTrackPools(mine);
+        }
+      }
+      if (habitResp.ok) {
+        const habitData = (await habitResp.json()) as { pools?: SyncedMemberHabitPool[] };
+        if (Array.isArray(habitData.pools)) {
+          setSyncedMemberHabitPools(habitData.pools);
+        }
+      }
+    } catch {
+      // Keep current cached pools on transient network error
+    } finally {
+      setLoadingSyncedPools(false);
+    }
+  }, [walletAddress]);
+
+  useEffect(() => {
+    void fetchUserSyncedPools();
+  }, [fetchUserSyncedPools, exploreRefreshKey, stakes.length]);
 
   const todayFormatted = useMemo(() => {
     const d = new Date(nowMs);
     return `Today ${d.toLocaleDateString(undefined, { day: '2-digit', month: 'short' })}`;
   }, [Math.floor(nowMs / 60000)]);
 
+  // Merge local active Habit Stakes with any server-synced public Habit Pools created/joined by this wallet
   const activeStakes = useMemo(() => {
-    return stakes
-      .filter((s) => s.status === 'locked' || s.status === 'ringing')
-      .map((s) => {
+    const localActive = stakes.filter((s) => s.status === 'locked' || s.status === 'ringing');
+    const knownIds = new Set<string>();
+    const knownPdas = new Set<string>();
+    for (const s of stakes) {
+      knownIds.add(s.id);
+      if (s.id.startsWith('joined-')) {
+        knownIds.add(s.id.slice('joined-'.length));
+      } else {
+        knownIds.add(`joined-${s.id}`);
+      }
+      if (s.escrowPda) knownPdas.add(s.escrowPda);
+    }
+
+    const syncedExtras: Array<{
+      stake: StakeCommitment;
+      syncedPoolId: string;
+    }> = [];
+    for (const pool of syncedMemberHabitPools) {
+      if (
+        knownIds.has(pool.id) ||
+        knownIds.has(`joined-${pool.id}`) ||
+        (pool.poolPubkey && knownPdas.has(pool.poolPubkey))
+      ) {
+        continue;
+      }
+      const totalDays = Math.max(1, pool.totalDays || 7);
+      const payoutPreview = calculateDailyPayoutBreakdown({
+        totalStake: pool.stakeAmount,
+        totalDays,
+        token: pool.tokenSymbol,
+        visibility: 'community',
+      });
+      syncedExtras.push({
+        syncedPoolId: pool.id,
+        stake: {
+          id: `joined-${pool.id}`,
+          categoryId: pool.categoryId || 'morning_wakeup',
+          categoryName: pool.title,
+          environmentHint: pool.environmentHint || 'Live photo verification',
+          visibility: 'community',
+          poolName: pool.title,
+          squadName: pool.title,
+          totalDays,
+          completedDays: 0,
+          dailyPrincipal: payoutPreview.baseDailyPrincipal,
+          claimedPrincipalTotal: 0,
+          amount: pool.stakeAmount,
+          token: pool.tokenSymbol,
+          protocolFeePct: TOKEN_CONFIGS[pool.tokenSymbol].protocolFeePct,
+          alarmHour: pool.alarmHour,
+          alarmMinute: pool.alarmMinute,
+          alarmSound: alarmSettings.selectedSound || 'siren',
+          escrowPda: pool.poolPubkey || '',
+          joinTxSignature: '',
+          onchainConfirmed: true,
+          explorerUrl: '',
+          recentBlockhash: '',
+          createdAt: pool.createdAt ? Date.parse(pool.createdAt) || Date.now() : Date.now(),
+          status: 'locked',
+          slashedBonusEstimate: payoutPreview.estDailyBonus,
+        },
+      });
+    }
+
+    const combined: Array<{
+      stake: StakeCommitment;
+      nextTs: number;
+      remainingMs: number;
+      syncedPoolId?: string;
+    }> = [
+      ...localActive.map((s) => {
         const nextTs = getNextAlarmTimestamp(s.alarmHour, s.alarmMinute, nowMs);
         return {
           stake: s,
           nextTs,
           remainingMs: nextTs - nowMs,
+          syncedPoolId: s.id.startsWith('joined-') ? s.id.slice('joined-'.length) : undefined,
         };
-      })
-      .sort((a, b) => a.remainingMs - b.remainingMs);
-  }, [stakes, nowMs]);
+      }),
+      ...syncedExtras.map(({ stake, syncedPoolId }) => {
+        const nextTs = getNextAlarmTimestamp(stake.alarmHour, stake.alarmMinute, nowMs);
+        return {
+          stake,
+          nextTs,
+          remainingMs: nextTs - nowMs,
+          syncedPoolId,
+        };
+      }),
+    ];
+
+    return combined.sort((a, b) => a.remainingMs - b.remainingMs);
+  }, [stakes, syncedMemberHabitPools, alarmSettings.selectedSound, nowMs]);
+
+  const activeTrackPoolEntries = useMemo(() => {
+    const nowSec = Math.floor(nowMs / 1000);
+    const items: Array<Extract<UnifiedDeadlineEntry, { kind: 'track' }>> = [];
+
+    for (const pool of userTrackPools) {
+      const participant =
+        pool.participants.find((p) => p.walletPubkey === walletAddress) || null;
+      const isCreator = pool.creatorPubkey === walletAddress;
+      if (!isCreator && !participant) continue;
+      if (participant?.isEliminated || participant?.hasClaimed) continue;
+
+      const durationDays = Math.max(1, pool.durationDays || 1);
+      const poolEndSec = pool.startTimestampSec + durationDays * 86_400;
+      const elapsedDay = Math.max(
+        1,
+        Math.min(
+          durationDays,
+          Math.floor(Math.max(0, nowSec - pool.startTimestampSec) / 86_400) + 1
+        )
+      );
+      const completedToday = (participant?.lastCheckinDay ?? 0) >= elapsedDay;
+      const allDaysClaimed =
+        (participant?.claimedDays?.length ?? 0) >= durationDays &&
+        (participant?.daysCompleted ?? 0) >= durationDays;
+      if (nowSec >= poolEndSec && allDaysClaimed) continue;
+
+      const targetDay = completedToday ? Math.min(durationDays, elapsedDay + 1) : elapsedDay;
+      const cycleDeadlineSec = pool.startTimestampSec + targetDay * 86_400;
+      const nextTs = cycleDeadlineSec * 1000;
+      const remainingMs = Math.max(0, nextTs - nowMs);
+      const deadlineHour = new Date(nextTs).getHours();
+
+      items.push({
+        kind: 'track',
+        id: `track:${pool.id}`,
+        pool,
+        nextTs,
+        remainingMs,
+        deadlineHour,
+        currentDay: elapsedDay,
+        completedToday,
+        isCreator,
+      });
+    }
+
+    return items.sort((a, b) => a.remainingMs - b.remainingMs);
+  }, [userTrackPools, walletAddress, nowMs]);
 
   const filteredStakes = useMemo(() => {
     if (timeFilter === 'all') return activeStakes;
@@ -335,6 +565,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (shareTimerRef.current !== null) {
         window.clearTimeout(shareTimerRef.current);
       }
+      if (trackShareTimerRef.current !== null) {
+        window.clearTimeout(trackShareTimerRef.current);
+      }
     };
   }, []);
 
@@ -368,6 +601,124 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
     return merged;
   }, [filteredStakes, exitingSlashed, nowMs]);
+
+  const totalActiveCommitmentsCount = activeStakes.length + activeTrackPoolEntries.length;
+
+  // Unified deadline-ranked X-axis deck combining Habit Stakes + Track Pools (nearest deadline first)
+  const displayedDeadlines = useMemo<UnifiedDeadlineEntry[]>(() => {
+    const habitItems: UnifiedDeadlineEntry[] =
+      poolKindFilter === 'track'
+        ? []
+        : displayedStakes.map((entry) => ({
+            kind: 'habit',
+            id: `habit:${entry.stake.id}`,
+            stake: entry.stake,
+            nextTs: entry.nextTs,
+            remainingMs: entry.remainingMs,
+            deadlineHour: entry.stake.alarmHour,
+            isSlashingOut: entry.isSlashingOut,
+            syncedPoolId: entry.syncedPoolId,
+          }));
+
+    const trackItems: UnifiedDeadlineEntry[] =
+      poolKindFilter === 'habit'
+        ? []
+        : activeTrackPoolEntries.filter((item) => {
+            if (timeFilter === 'all') return true;
+            if (timeFilter === 'morning') return item.deadlineHour < 12;
+            if (timeFilter === 'midday') return item.deadlineHour >= 12 && item.deadlineHour < 17;
+            return item.deadlineHour >= 17;
+          });
+
+    return [...habitItems, ...trackItems].sort((a, b) => a.remainingMs - b.remainingMs);
+  }, [displayedStakes, activeTrackPoolEntries, poolKindFilter, timeFilter]);
+
+  const syncRailScrollState = useCallback(() => {
+    const el = deadlineRailRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    const canLeft = el.scrollLeft > 8;
+    const canRight = el.scrollLeft < maxScroll - 8;
+    const firstCard = el.querySelector<HTMLElement>('[data-deadline-card="true"]');
+    const stride = firstCard ? firstCard.offsetWidth + 16 : 360;
+    const activeIndex =
+      displayedDeadlines.length <= 1
+        ? 0
+        : Math.min(
+            displayedDeadlines.length - 1,
+            Math.max(0, Math.round(el.scrollLeft / Math.max(1, stride)))
+          );
+    setRailScrollState((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight && prev.activeIndex === activeIndex
+        ? prev
+        : { canLeft, canRight, activeIndex }
+    );
+  }, [displayedDeadlines.length]);
+
+  useEffect(() => {
+    syncRailScrollState();
+    const el = deadlineRailRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => syncRailScrollState());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [syncRailScrollState, displayedDeadlines.length]);
+
+  // Reset X-axis deck to the front (#1 nearest deadline) whenever filters change
+  useEffect(() => {
+    const el = deadlineRailRef.current;
+    if (el) {
+      el.scrollTo({ left: 0, behavior: 'smooth' });
+    }
+  }, [poolKindFilter, timeFilter]);
+
+  const scrollDeadlineRailBy = (direction: -1 | 1) => {
+    const el = deadlineRailRef.current;
+    if (!el) return;
+    const firstCard = el.querySelector<HTMLElement>('[data-deadline-card="true"]');
+    const stride = firstCard ? firstCard.offsetWidth + 16 : 380;
+    el.scrollBy({ left: direction * stride, behavior: 'smooth' });
+  };
+
+  const scrollDeadlineRailToIndex = (index: number) => {
+    const el = deadlineRailRef.current;
+    if (!el) return;
+    const cards = el.querySelectorAll<HTMLElement>('[data-deadline-card="true"]');
+    const target = cards[index];
+    if (target) {
+      el.scrollTo({ left: Math.max(0, target.offsetLeft - 2), behavior: 'smooth' });
+    }
+  };
+
+  const handleShareTrackPool = async (pool: StepStakePool) => {
+    const origin =
+      typeof window !== 'undefined' && window.location.origin
+        ? window.location.origin
+        : 'https://actake.app';
+    const shareUrl = `${origin}/?trackPool=${encodeURIComponent(pool.id)}`;
+    const trackMeta = ACCOUNTABILITY_TRACKS[pool.category];
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        await navigator.share({
+          title: `Join ${pool.title} on Actake`,
+          text: `${pool.targetMetric.toLocaleString()} ${trackMeta.unitShort}/day · $${pool.stakeAmount} ${pool.tokenSymbol} staked`,
+          url: shareUrl,
+        });
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+      }
+    } catch {
+      // ignore user cancel / clipboard error
+    }
+    setSharedTrackPoolId(pool.id);
+    if (trackShareTimerRef.current !== null) {
+      window.clearTimeout(trackShareTimerRef.current);
+    }
+    trackShareTimerRef.current = window.setTimeout(() => {
+      setSharedTrackPoolId((prev) => (prev === pool.id ? null : prev));
+      trackShareTimerRef.current = null;
+    }, 2200);
+  };
 
   const verifiedUnclaimedStakes = useMemo(
     () => stakes.filter((s) => s.status === 'verified'),
@@ -874,7 +1225,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          {/* 4-Action Circular Button Strip (Fund, Withdraw, New Stake, Community) */}
+          {/* 4-Action Circular Button Strip (Fund, Withdraw, New Stake, Stats) */}
           <div className="relative z-10 grid grid-cols-4 gap-2 pt-1">
             <button
               type="button"
@@ -911,13 +1262,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
             <button
               type="button"
-              onClick={() => onOpenSquadLobby('squad-7am-club')}
+              onClick={onOpenStats}
               className="flex flex-col items-center gap-1.5 group min-h-[44px]"
             >
               <span className="w-12 h-12 rounded-full bg-white/12 group-hover:bg-white/20 text-white flex items-center justify-center transition-colors">
-                <Users className="w-5 h-5" />
+                <BarChart3 className="w-5 h-5" />
               </span>
-              <span className="text-[11px] font-semibold text-white/85">Community</span>
+              <span className="text-[11px] font-semibold text-white/85">Stats</span>
             </button>
           </div>
         </div>
@@ -949,22 +1300,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         ) · <span className="text-[#F16A2E] font-semibold">In {cd.compact}</span>
                       </p>
 
-                      {/* Overlapping Community Avatars */}
-                      <div className="pt-1 flex flex-wrap items-center gap-3">
-                        <div className="flex items-center -space-x-2">
-                          {['AL', 'SA', 'NI'].map((init) => (
-                            <div
-                              key={init}
-                              className="w-8 h-8 rounded-full bg-[#141416] text-white text-[11px] font-bold flex items-center justify-center border-2 border-white"
-                            >
-                              {init}
-                            </div>
-                          ))}
-                          <div className="w-8 h-8 rounded-full bg-[#FFE3D5] text-[#F16A2E] text-[11px] font-bold flex items-center justify-center border-2 border-white tabular-nums">
-                            +42
-                          </div>
-                        </div>
-                        <span className="text-xs text-[#6B6663]">
+                      <div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-[#6B6663]">
+                        <Volume2 className="w-3.5 h-3.5 text-[#F16A2E] shrink-0" />
+                        <span>
                           {soundName} · {alarmSettings.strictMode ? 'Strict' : 'Standard'}
                         </span>
                       </div>
@@ -1232,37 +1570,97 @@ export const HomeView: React.FC<HomeViewProps> = ({
       <ScrollableCalendarStrip
         nowMs={nowMs}
         streakDays={streakDays}
-        activeStakeCount={activeStakes.length}
+        activeStakeCount={totalActiveCommitmentsCount}
       />
 
-      {/* Active Stakes + Right Column (Escrow Breakdown + Live Community Pulse) */}
+      {/* Active Stakes & Track Pools X-Axis Overlay + Right Column (Escrow Breakdown & GeoDrops Spotlight) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-7 space-y-4">
+        <div className="lg:col-span-7 space-y-4 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display text-lg font-extrabold text-[#111114]">
-                Available Hours
-              </h2>
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-lg font-extrabold text-[#111114]">
+                  Available Hours
+                </h2>
+                <span className="px-2 py-0.5 rounded-full bg-[#FFF0E6] text-[#F16A2E] text-[10px] font-bold uppercase tracking-wider">
+                  Nearest First
+                </span>
+              </div>
               <p className="text-xs text-[#6B6663]">
-                Filter active staked deadlines by time of day
+                Your Habit Stakes &amp; Track Pools ranked by closest deadline — scroll right for what&apos;s next
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenMissions}
-              className="min-h-[40px] px-3 py-1.5 rounded-full text-xs font-bold text-[#F16A2E] hover:bg-[#FFF0E6] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Habit Stake</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {displayedDeadlines.length > 1 && (
+                <div className="inline-flex items-center gap-1 mr-1">
+                  <span className="text-[11px] font-semibold text-[#877F7A] tabular-nums pr-1">
+                    {Math.min(railScrollState.activeIndex + 1, displayedDeadlines.length)}/
+                    {displayedDeadlines.length}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Scroll to previous deadline"
+                    disabled={!railScrollState.canLeft}
+                    onClick={() => scrollDeadlineRailBy(-1)}
+                    className="w-8 h-8 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E] disabled:opacity-40 text-[#111114] flex items-center justify-center transition-colors"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Scroll to next deadline"
+                    disabled={!railScrollState.canRight}
+                    onClick={() => scrollDeadlineRailBy(1)}
+                    className="w-8 h-8 rounded-full bg-white border border-[#EFE2D9] hover:border-[#F16A2E] disabled:opacity-40 text-[#111114] flex items-center justify-center transition-colors"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenMissions}
+                className="min-h-[40px] px-3 py-1.5 rounded-full text-xs font-bold text-[#F16A2E] hover:bg-[#FFF0E6] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Pool</span>
+              </button>
+            </div>
           </div>
 
-          {/* Interactive Time-of-Day Filter Pills */}
+          {/* Front Filter Strip: Pool Type + Time-of-Day */}
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
             {(
               [
-                { id: 'all', label: `All Day (${activeStakes.length})` },
+                { id: 'all', label: `All (${totalActiveCommitmentsCount})` },
+                { id: 'habit', label: `Habit Stakes (${activeStakes.length})` },
+                { id: 'track', label: `Track Pools (${activeTrackPoolEntries.length})` },
+              ] as const
+            ).map((opt) => {
+              const active = poolKindFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setPoolKindFilter(opt.id)}
+                  className={`min-h-[40px] px-3.5 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap shrink-0 border ${
+                    active
+                      ? 'bg-[#111114] border-[#111114] text-white shadow-xs'
+                      : 'bg-white border-[#EFE2D9] text-[#111114] hover:bg-[#FFF9F5]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+
+            <span className="h-5 w-px bg-[#EADBD1] shrink-0 mx-0.5" aria-hidden="true" />
+
+            {(
+              [
+                { id: 'all', label: 'All Day' },
                 { id: 'morning', label: 'Morning' },
                 { id: 'midday', label: 'Mid-day' },
                 { id: 'afternoon', label: 'Afternoon' },
@@ -1274,10 +1672,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => setTimeFilter(opt.id)}
-                  className={`min-h-[44px] px-4 py-2 rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 border ${
+                  className={`min-h-[40px] px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 border ${
                     active
-                      ? 'bg-[#111114] border-[#111114] text-white shadow-xs'
-                      : 'bg-white border-[#EFE2D9] text-[#111114] hover:bg-[#FFF9F5]'
+                      ? 'bg-[#FFF0E6] border-[#F16A2E] text-[#F16A2E]'
+                      : 'bg-white border-[#EFE2D9] text-[#6B6663] hover:text-[#111114] hover:bg-[#FFF9F5]'
                   }`}
                 >
                   {opt.label}
@@ -1286,285 +1684,652 @@ export const HomeView: React.FC<HomeViewProps> = ({
             })}
           </div>
 
-          {/* Habit Stake Cards */}
-          {displayedStakes.length === 0 ? (
-            <EmptyState
-              showMascot
-              title={
-                timeFilter === 'all'
-                  ? 'No Active Habit Stakes Yet'
-                  : `No ${timeFilter} deadlines scheduled`
-              }
-              description={
-                timeFilter === 'all'
-                  ? 'Lock your first daily routine stake on Solana Devnet and arm a live AI verification alarm.'
-                  : 'Switch back to All Day or schedule a new habit stake for this time window.'
-              }
-              ctaLabel={timeFilter === 'all' ? 'Schedule New Stake' : 'Show All Deadlines'}
-              onCta={() => {
-                if (timeFilter === 'all') {
-                  onOpenMissions();
-                } else {
-                  setTimeFilter('all');
+          {/* Horizontal X-Axis Scrolling Overlay Deck */}
+          {displayedDeadlines.length === 0 ? (
+            loadingSyncedPools ? (
+              <div className="actake-card p-6 flex items-center justify-center gap-2.5 text-xs font-semibold text-[#6B6663]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#F16A2E]" />
+                <span>Syncing your Habit Stakes &amp; Track Pools...</span>
+              </div>
+            ) : (
+              <EmptyState
+                showMascot
+                title={
+                  timeFilter === 'all' && poolKindFilter === 'all'
+                    ? 'No Active Stakes or Track Pools Yet'
+                    : poolKindFilter === 'track'
+                      ? 'No Active Track Pools Yet'
+                      : `No matching ${timeFilter === 'all' ? '' : `${timeFilter} `}deadlines scheduled`
                 }
-              }}
-            />
+                description={
+                  timeFilter === 'all' && poolKindFilter === 'all'
+                    ? 'Lock a Habit Stake or join/create a Steps, Gym, or Deep Study Track Pool — every deadline appears here ranked nearest first.'
+                    : 'Reset filters or launch a new Habit Stake or Track Pool to track it here.'
+                }
+                ctaLabel={
+                  timeFilter === 'all' && poolKindFilter === 'all'
+                    ? 'Create or Join Pool'
+                    : 'Show All Deadlines'
+                }
+                onCta={() => {
+                  if (timeFilter === 'all' && poolKindFilter === 'all') {
+                    onOpenMissions();
+                  } else {
+                    setTimeFilter('all');
+                    setPoolKindFilter('all');
+                  }
+                }}
+              />
+            )
           ) : (
-            <div className="space-y-3.5">
-              {displayedStakes.map(({ stake, nextTs, remainingMs, isSlashingOut }) => {
-                const fmt = formatClockTime12h(stake.alarmHour, stake.alarmMinute);
-                const cd = formatCountdownParts(remainingMs);
-                const dayText = isSameDayAlarm(nextTs, nowMs);
-                const totalWindowMs = 24 * 60 * 60 * 1000;
-                const progressPct = Math.max(
-                  10,
-                  Math.min(96, Math.round(((totalWindowMs - remainingMs) / totalWindowMs) * 100))
-                );
-                const isPendingSlash = !isSlashingOut && slashingStakeId === stake.id;
-                const shortTreasury = treasuryConfig?.treasuryWallet
-                  ? `${treasuryConfig.treasuryWallet.slice(0, 4)}...${treasuryConfig.treasuryWallet.slice(-4)}`
-                  : 'Actake Treasury';
-
-                return (
+            <div className="relative group/rail">
+              {/* Left X-Axis Gradient Fade Overlay & Floating Scroll Button */}
+              {railScrollState.canLeft && (
+                <>
                   <div
-                    key={stake.id}
-                    className={isSlashingOut ? 'actake-slash-row' : undefined}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 left-0 w-12 bg-gradient-to-r from-[#FFF6F0] via-[#FFF6F0]/80 to-transparent z-10 rounded-l-[24px]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Scroll deadlines left"
+                    onClick={() => scrollDeadlineRailBy(-1)}
+                    className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-white/95 hover:bg-[#111114] text-[#111114] hover:text-white border border-[#EFE2D9] shadow-[0_8px_22px_rgba(17,17,20,0.14)] items-center justify-center transition-all"
                   >
-                    <div className={isSlashingOut ? 'actake-slash-row-inner' : undefined}>
-                      <div
-                        className={`actake-card p-5 flex flex-col justify-between gap-4 relative transition-colors duration-300 ${
-                          isSlashingOut
-                            ? 'actake-slash-card pointer-events-none'
-                            : isPendingSlash
-                              ? 'border-[#FCA5A5] bg-[#FFF8F8]'
-                              : ''
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-3.5 min-w-0">
-                            <div
-                              className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 transition-colors duration-300 ${
-                                isSlashingOut
-                                  ? 'bg-[#FEE2E2] text-[#DC2626]'
-                                  : 'bg-[#FFF2EA] text-[#F16A2E]'
-                              }`}
-                            >
-                              {isSlashingOut ? (
-                                <ArrowUpRight className="w-5 h-5" />
-                              ) : (
-                                <Camera className="w-5 h-5" />
-                              )}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <div
-                                  className={`font-display text-base font-bold truncate transition-colors duration-300 ${
-                                    isSlashingOut ? 'text-[#991B1B] line-through' : 'text-[#111114]'
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+
+              {/* Right X-Axis Gradient Fade Overlay & Floating Scroll Button */}
+              {railScrollState.canRight && (
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 right-0 w-14 bg-gradient-to-l from-[#FFF6F0] via-[#FFF6F0]/80 to-transparent z-10 rounded-r-[24px]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Scroll deadlines right to see what is next"
+                    onClick={() => scrollDeadlineRailBy(1)}
+                    className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-[#111114]/95 hover:bg-[#F16A2E] text-white shadow-[0_8px_22px_rgba(17,17,20,0.22)] items-center justify-center transition-all"
+                  >
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+
+              <div
+                ref={deadlineRailRef}
+                onScroll={syncRailScrollState}
+                onMouseDown={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('button, a, input, select, textarea')) return;
+                  const el = deadlineRailRef.current;
+                  if (!el || displayedDeadlines.length <= 1) return;
+                  railDragRef.current = {
+                    isDown: true,
+                    startX: e.pageX - el.offsetLeft,
+                    startScrollLeft: el.scrollLeft,
+                    moved: false,
+                  };
+                }}
+                onMouseMove={(e) => {
+                  if (!railDragRef.current.isDown) return;
+                  const el = deadlineRailRef.current;
+                  if (!el) return;
+                  const x = e.pageX - el.offsetLeft;
+                  const walk = x - railDragRef.current.startX;
+                  if (Math.abs(walk) > 6) {
+                    railDragRef.current.moved = true;
+                    e.preventDefault();
+                    el.scrollLeft = railDragRef.current.startScrollLeft - walk;
+                  }
+                }}
+                onMouseUp={() => {
+                  railDragRef.current.isDown = false;
+                }}
+                onMouseLeave={() => {
+                  railDragRef.current.isDown = false;
+                }}
+                className={`flex flex-nowrap gap-4 overflow-x-auto pb-2 pt-0.5 snap-x snap-mandatory scroll-smooth select-none ${
+                  displayedDeadlines.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+                }`}
+                style={{ scrollbarWidth: 'thin' }}
+              >
+                {displayedDeadlines.map((entry, idx) => {
+                  const cardWidthClass =
+                    displayedDeadlines.length === 1
+                      ? 'w-full shrink-0 snap-start'
+                      : 'w-[88%] sm:w-[415px] shrink-0 snap-start';
+                  const isFirstUpNext = idx === 0;
+
+                  if (entry.kind === 'track') {
+                    const { pool, nextTs, remainingMs, currentDay, completedToday, isCreator } =
+                      entry;
+                    const trackMeta = ACCOUNTABILITY_TRACKS[pool.category];
+                    const cd = formatCountdownParts(remainingMs);
+                    const deadlineDate = new Date(nextTs);
+                    const deadlineFmt = formatClockTime12h(
+                      deadlineDate.getHours(),
+                      deadlineDate.getMinutes()
+                    );
+                    const dayText = isSameDayAlarm(nextTs, nowMs);
+                    const totalWindowMs = 24 * 60 * 60 * 1000;
+                    const progressPct = completedToday
+                      ? 100
+                      : Math.max(
+                          10,
+                          Math.min(
+                            96,
+                            Math.round(((totalWindowMs - remainingMs) / totalWindowMs) * 100)
+                          )
+                        );
+                    const dailyPrincipal =
+                      pool.dailyPrincipal || pool.stakeAmount / Math.max(1, pool.durationDays);
+                    const survivorsCount = Math.max(1, pool.activeParticipants);
+                    const projectedBonus =
+                      pool.visibility === 'solo'
+                        ? 0
+                        : Number(
+                            (
+                              ((pool.forfeitedVaultBalance / survivorsCount) *
+                                pool.skrMultiplierBps) /
+                              10_000
+                            ).toFixed(2)
+                          );
+                    const trackExplorerUrl = pool.createTxSignature
+                      ? buildDevnetExplorerTxUrl(pool.createTxSignature)
+                      : null;
+
+                    return (
+                      <div key={entry.id} data-deadline-card="true" className={cardWidthClass}>
+                        <div className="actake-card p-5 h-full flex flex-col justify-between gap-4 relative border-[#EFE2D9] hover:border-[#F16A2E]/45 transition-colors">
+                          <div className="space-y-3">
+                            {/* Top Urgency Rank + Pool Type Row */}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider shrink-0 ${
+                                    isFirstUpNext
+                                      ? 'bg-[#F16A2E] text-white'
+                                      : 'bg-[#F7EFEA] text-[#6B6663]'
                                   }`}
                                 >
-                                  {stake.categoryName}
+                                  {isFirstUpNext ? '#1 Next Up' : `#${idx + 1}`}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full bg-[#FFF2EA] text-[#C2410C] text-[10px] font-bold truncate">
+                                  Track Pool · {trackMeta.shortLabel}
+                                </span>
+                              </div>
+                              <span className="text-[11px] font-semibold text-[#6B6663] whitespace-nowrap shrink-0">
+                                {pool.visibility === 'community'
+                                  ? `Public · ${pool.totalParticipants} ${pool.totalParticipants === 1 ? 'member' : 'members'}`
+                                  : isCreator
+                                    ? 'Personal Solo'
+                                    : 'Joined Solo'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-3.5 min-w-0">
+                                <div className="w-11 h-11 rounded-2xl bg-[#111114] text-[#F16A2E] flex items-center justify-center shrink-0">
+                                  {pool.category === 0 ? (
+                                    <Footprints className="w-5 h-5" />
+                                  ) : pool.category === 1 ? (
+                                    <Dumbbell className="w-5 h-5" />
+                                  ) : (
+                                    <BookOpen className="w-5 h-5" />
+                                  )}
                                 </div>
-                                {isSlashingOut && (
-                                  <span className="px-2 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-bold uppercase tracking-wider shrink-0">
-                                    Slashed
-                                  </span>
-                                )}
+                                <div className="min-w-0">
+                                  <div className="font-display text-base font-bold text-[#111114] truncate">
+                                    {pool.title}
+                                  </div>
+                                  <div className="text-xs text-[#6B6663] mt-0.5 tabular-nums">
+                                    Day {currentDay}/{pool.durationDays} ·{' '}
+                                    {pool.targetMetric.toLocaleString()} {trackMeta.unitShort}/day ·{' '}
+                                    {pool.tokenSymbol}
+                                  </div>
+                                  <p className="text-xs text-[#877F7A] mt-1 line-clamp-1">
+                                    {pool.category === 1 && pool.gymLocationName
+                                      ? `Geofence: ${pool.gymLocationName}`
+                                      : trackMeta.proofMethodLabel}
+                                  </p>
+                                </div>
                               </div>
-                              <div className="text-xs text-[#6B6663] mt-0.5 tabular-nums">
-                                {isSlashingOut ? (
-                                  <span className="font-semibold text-[#B91C1C]">
-                                    50% to Treasury ({shortTreasury}) · 50% back to owner
-                                  </span>
-                                ) : (
-                                  <>
-                                    {fmt.full} ({dayText}) · {stake.visibility === 'community' ? 'Public Community' : 'Solo'} ·{' '}
-                                    {(stake.totalDays ?? 1) > 1
-                                      ? `Day ${Math.min(stake.totalDays ?? 1, (stake.completedDays ?? 0) + 1)}/${stake.totalDays}`
-                                      : stake.frequencyLabel || 'Once'}{' '}
-                                    · {stake.token} {stake.protocolFeePct === 0 ? '(0% fee)' : '(SPL)'}
-                                  </>
-                                )}
+
+                              <div className="text-right shrink-0 tabular-nums">
+                                <div className="font-display text-lg font-extrabold text-[#111114]">
+                                  ${pool.stakeAmount.toFixed(2)}
+                                </div>
+                                <div className="text-xs font-semibold text-[#16A34A]">
+                                  ${dailyPrincipal.toFixed(2)}/day
+                                  {projectedBonus > 0 ? ` · +$${projectedBonus.toFixed(2)}` : ''}
+                                </div>
                               </div>
-                              {stake.motivationNote && !isSlashingOut && (
-                                <p className="text-xs text-[#877F7A] mt-1 line-clamp-1">
-                                  “{stake.motivationNote}”
-                                </p>
-                              )}
                             </div>
                           </div>
 
-                          <div className="text-right shrink-0 tabular-nums relative">
-                            {isSlashingOut && (
-                              <div
-                                aria-live="polite"
-                                className="actake-funds-outflow-chip absolute -top-2 right-0 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-extrabold shadow-[0_8px_18px_rgba(220,38,38,0.35)] whitespace-nowrap"
-                              >
-                                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                                <span>
-                                  -${(stake.amount * 0.5).toFixed(2)} {stake.token}
+                          <div className="space-y-3">
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-xs tabular-nums">
+                                <span
+                                  className={
+                                    completedToday
+                                      ? 'text-[#16A34A] font-semibold inline-flex items-center gap-1'
+                                      : cd.isUrgent
+                                        ? 'text-[#F16A2E] font-semibold inline-flex items-center gap-1'
+                                        : 'text-[#6B6663] inline-flex items-center gap-1'
+                                  }
+                                >
+                                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {completedToday
+                                      ? `Today done · Next in ${cd.compact}`
+                                      : remainingMs <= 0
+                                        ? 'Deadline reached — check in now'
+                                        : `Deadline in ${cd.compact}`}
+                                  </span>
+                                </span>
+                                <span className="text-[#6B6663]">
+                                  {completedToday
+                                    ? 'Checked In'
+                                    : `${deadlineFmt.full} (${dayText})`}
+                                </span>
+                              </div>
+                              <div className="h-2 w-full rounded-full overflow-hidden bg-[#F7ECE6]">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    completedToday
+                                      ? 'bg-gradient-to-r from-[#16A34A] to-[#4ADE80]'
+                                      : 'bg-gradient-to-r from-[#F16A2E] to-[#FF9B6B]'
+                                  }`}
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F6EFEA]">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {trackExplorerUrl && (
+                                  <a
+                                    href={trackExplorerUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] hover:underline whitespace-nowrap shrink-0"
+                                  >
+                                    <span>Devnet Tx</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareTrackPool(pool)}
+                                  className={`min-h-[38px] px-3 py-1.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                                    sharedTrackPoolId === pool.id
+                                      ? 'bg-[#ECFDF5] border-[#BBF7D0] text-[#16A34A]'
+                                      : 'bg-white border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] hover:text-[#F16A2E]'
+                                  }`}
+                                >
+                                  {sharedTrackPoolId === pool.id ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Share2 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                                      <span>Share</span>
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenTrackPool ? onOpenTrackPool(pool.id) : onOpenMissions()
+                                  }
+                                  className="min-h-[38px] px-4 py-1.5 rounded-full bg-[#111114] hover:bg-[#F16A2E] text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  Open Track
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const { stake, nextTs, remainingMs, isSlashingOut, syncedPoolId } = entry;
+                  const fmt = formatClockTime12h(stake.alarmHour, stake.alarmMinute);
+                  const cd = formatCountdownParts(remainingMs);
+                  const dayText = isSameDayAlarm(nextTs, nowMs);
+                  const totalWindowMs = 24 * 60 * 60 * 1000;
+                  const progressPct = Math.max(
+                    10,
+                    Math.min(
+                      96,
+                      Math.round(((totalWindowMs - remainingMs) / totalWindowMs) * 100)
+                    )
+                  );
+                  const isPendingSlash = !isSlashingOut && slashingStakeId === stake.id;
+                  const shortTreasury = treasuryConfig?.treasuryWallet
+                    ? `${treasuryConfig.treasuryWallet.slice(0, 4)}...${treasuryConfig.treasuryWallet.slice(-4)}`
+                    : 'Actake Treasury';
+
+                  return (
+                    <div
+                      key={entry.id}
+                      data-deadline-card="true"
+                      className={`${cardWidthClass} ${isSlashingOut ? 'actake-slash-row' : ''}`}
+                    >
+                      <div className={isSlashingOut ? 'actake-slash-row-inner h-full' : 'h-full'}>
+                        <div
+                          className={`actake-card p-5 h-full flex flex-col justify-between gap-4 relative transition-colors duration-300 ${
+                            isSlashingOut
+                              ? 'actake-slash-card pointer-events-none'
+                              : isPendingSlash
+                                ? 'border-[#FCA5A5] bg-[#FFF8F8]'
+                                : ''
+                          }`}
+                        >
+                          <div className="space-y-3">
+                            {/* Top Urgency Rank + Pool Type Row */}
+                            {!isSlashingOut && (
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider shrink-0 ${
+                                      isFirstUpNext
+                                        ? 'bg-[#F16A2E] text-white'
+                                        : 'bg-[#F7EFEA] text-[#6B6663]'
+                                    }`}
+                                  >
+                                    {isFirstUpNext ? '#1 Next Up' : `#${idx + 1}`}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full bg-[#F8F3EF] text-[#111114] text-[10px] font-bold truncate">
+                                    Habit Stake
+                                  </span>
+                                </div>
+                                <span className="text-[11px] font-semibold text-[#6B6663] whitespace-nowrap shrink-0">
+                                  {stake.visibility === 'community' ? 'Public Pool' : 'Personal Solo'}
                                 </span>
                               </div>
                             )}
-                            <div
-                              className={`font-display text-lg font-extrabold transition-colors duration-300 ${
-                                isSlashingOut ? 'text-[#DC2626] line-through opacity-75' : 'text-[#111114]'
-                              }`}
-                            >
-                              {isSlashingOut
-                                ? `-$${(stake.amount * 0.5).toFixed(2)}`
-                                : `$${stake.amount.toFixed(2)}`}
-                            </div>
-                            <div
-                              className={`text-xs font-semibold transition-colors duration-300 ${
-                                isSlashingOut ? 'text-[#B91C1C]' : 'text-[#16A34A]'
-                              }`}
-                            >
-                              {isSlashingOut
-                                ? '50% Treasury · 50% Owner'
-                                : (stake.totalDays ?? 1) > 1
-                                  ? `$${(stake.dailyPrincipal ?? stake.amount / Math.max(1, stake.totalDays ?? 1)).toFixed(2)}/day · +$${stake.slashedBonusEstimate.toFixed(2)}`
-                                  : `+$${stake.slashedBonusEstimate.toFixed(2)} split`}
-                            </div>
-                          </div>
-                        </div>
 
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs tabular-nums">
-                            <span
-                              className={
-                                isSlashingOut
-                                  ? 'text-[#DC2626] font-semibold inline-flex items-center gap-1'
-                                  : cd.isUrgent
-                                    ? 'text-[#F16A2E] font-semibold'
-                                    : 'text-[#6B6663]'
-                              }
-                            >
-                              {isSlashingOut ? (
-                                <>
-                                  <ArrowUpRight className="w-3.5 h-3.5" />
-                                  <span>Draining escrow balance to Treasury...</span>
-                                </>
-                              ) : (
-                                `Deadline in ${cd.compact}`
-                              )}
-                            </span>
-                            <span className={isSlashingOut ? 'text-[#DC2626] font-bold' : 'text-[#6B6663]'}>
-                              {isSlashingOut ? '$0.00 left' : `${progressPct}% elapsed`}
-                            </span>
-                          </div>
-                          <div
-                            className={`h-2 w-full rounded-full overflow-hidden ${
-                              isSlashingOut ? 'bg-[#FEE2E2]' : 'bg-[#F7ECE6]'
-                            }`}
-                          >
-                            <div
-                              className={`h-full rounded-full ${
-                                isSlashingOut
-                                  ? 'w-full bg-gradient-to-r from-[#EF4444] to-[#B91C1C] actake-bar-drain'
-                                  : 'bg-gradient-to-r from-[#F16A2E] to-[#FF9B6B]'
-                              }`}
-                              style={isSlashingOut ? undefined : { width: `${progressPct}%` }}
-                            />
-                          </div>
-                        </div>
-
-                        {isSlashingOut ? (
-                          <div className="relative overflow-hidden rounded-2xl bg-[#FEE2E2]/80 border border-[#FECACA] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[#991B1B] font-semibold">
-                            <span
-                              aria-hidden="true"
-                              className="actake-transfer-sweep pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/45 to-transparent"
-                            />
-                            <span className="relative inline-flex items-center gap-1.5 truncate">
-                              <ArrowUpRight className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
-                              <span className="truncate">
-                                Funds routed away from your account → {shortTreasury}
-                              </span>
-                            </span>
-                            <span className="relative font-mono text-[11px] font-bold text-[#DC2626] shrink-0 tabular-nums">
-                              -${stake.amount.toFixed(2)} {stake.token}
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F6EFEA]">
-                            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                              <span className="inline-flex items-center gap-1.5 text-xs text-[#6B6663] truncate">
-                                <Volume2 className="w-3.5 h-3.5 text-[#F16A2E] shrink-0" />
-                                <span className="truncate">AI proof unlocks at {fmt.full}</span>
-                              </span>
-                              {stake.paidVia === 'pollar' && (
-                                <span className="text-[11px] font-bold text-[#F16A2E] whitespace-nowrap shrink-0">
-                                  Pollar Paid
-                                </span>
-                              )}
-                              {stake.explorerUrl && (
-                                <a
-                                  href={stake.explorerUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] hover:underline whitespace-nowrap shrink-0"
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-3.5 min-w-0">
+                                <div
+                                  className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 transition-colors duration-300 ${
+                                    isSlashingOut
+                                      ? 'bg-[#FEE2E2] text-[#DC2626]'
+                                      : 'bg-[#FFF2EA] text-[#F16A2E]'
+                                  }`}
                                 >
-                                  <span>Devnet Tx</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              )}
+                                  {isSlashingOut ? (
+                                    <ArrowUpRight className="w-5 h-5" />
+                                  ) : (
+                                    <Camera className="w-5 h-5" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <div
+                                      className={`font-display text-base font-bold truncate transition-colors duration-300 ${
+                                        isSlashingOut
+                                          ? 'text-[#991B1B] line-through'
+                                          : 'text-[#111114]'
+                                      }`}
+                                    >
+                                      {stake.categoryName}
+                                    </div>
+                                    {isSlashingOut && (
+                                      <span className="px-2 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-bold uppercase tracking-wider shrink-0">
+                                        Slashed
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs text-[#6B6663] mt-0.5 tabular-nums">
+                                    {isSlashingOut ? (
+                                      <span className="font-semibold text-[#B91C1C]">
+                                        50% to Treasury ({shortTreasury}) · 50% back to owner
+                                      </span>
+                                    ) : (
+                                      <>
+                                        {fmt.full} ({dayText}) ·{' '}
+                                        {(stake.totalDays ?? 1) > 1
+                                          ? `Day ${Math.min(stake.totalDays ?? 1, (stake.completedDays ?? 0) + 1)}/${stake.totalDays}`
+                                          : stake.frequencyLabel || 'Once'}{' '}
+                                        · {stake.token}{' '}
+                                        {stake.protocolFeePct === 0 ? '(0% fee)' : '(SPL)'}
+                                      </>
+                                    )}
+                                  </div>
+                                  {stake.motivationNote && !isSlashingOut && (
+                                    <p className="text-xs text-[#877F7A] mt-1 line-clamp-1">
+                                      “{stake.motivationNote}”
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0 tabular-nums relative">
+                                {isSlashingOut && (
+                                  <div
+                                    aria-live="polite"
+                                    className="actake-funds-outflow-chip absolute -top-2 right-0 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-extrabold shadow-[0_8px_18px_rgba(220,38,38,0.35)] whitespace-nowrap"
+                                  >
+                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                    <span>
+                                      -${(stake.amount * 0.5).toFixed(2)} {stake.token}
+                                    </span>
+                                  </div>
+                                )}
+                                <div
+                                  className={`font-display text-lg font-extrabold transition-colors duration-300 ${
+                                    isSlashingOut
+                                      ? 'text-[#DC2626] line-through opacity-75'
+                                      : 'text-[#111114]'
+                                  }`}
+                                >
+                                  {isSlashingOut
+                                    ? `-$${(stake.amount * 0.5).toFixed(2)}`
+                                    : `$${stake.amount.toFixed(2)}`}
+                                </div>
+                                <div
+                                  className={`text-xs font-semibold transition-colors duration-300 ${
+                                    isSlashingOut ? 'text-[#B91C1C]' : 'text-[#16A34A]'
+                                  }`}
+                                >
+                                  {isSlashingOut
+                                    ? '50% Treasury · 50% Owner'
+                                    : (stake.totalDays ?? 1) > 1
+                                      ? `$${(stake.dailyPrincipal ?? stake.amount / Math.max(1, stake.totalDays ?? 1)).toFixed(2)}/day · +$${stake.slashedBonusEstimate.toFixed(2)}`
+                                      : `+$${stake.slashedBonusEstimate.toFixed(2)} split`}
+                                </div>
+                              </div>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => void handleShareStake(stake)}
-                                aria-label={`Share ${stake.categoryName} stake link`}
-                                title={buildSquadBlinkUrl({
-                                  poolId: stake.id,
-                                  squadName:
-                                    stake.poolName || stake.squadName || stake.categoryName,
-                                  amount: stake.amount,
-                                  token: stake.token,
-                                  alarmTime: fmt.full,
-                                  escrowPda: stake.escrowPda,
-                                })}
-                                className={`min-h-[40px] px-3 py-1.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                                  sharedStakeId === stake.id
-                                    ? 'bg-[#ECFDF5] border-[#BBF7D0] text-[#16A34A]'
-                                    : 'bg-white border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] hover:text-[#F16A2E]'
+                          </div>
+
+                          <div className="space-y-3">
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-xs tabular-nums">
+                                <span
+                                  className={
+                                    isSlashingOut
+                                      ? 'text-[#DC2626] font-semibold inline-flex items-center gap-1'
+                                      : cd.isUrgent
+                                        ? 'text-[#F16A2E] font-semibold'
+                                        : 'text-[#6B6663]'
+                                  }
+                                >
+                                  {isSlashingOut ? (
+                                    <>
+                                      <ArrowUpRight className="w-3.5 h-3.5" />
+                                      <span>Draining escrow balance to Treasury...</span>
+                                    </>
+                                  ) : (
+                                    `Deadline in ${cd.compact}`
+                                  )}
+                                </span>
+                                <span
+                                  className={
+                                    isSlashingOut ? 'text-[#DC2626] font-bold' : 'text-[#6B6663]'
+                                  }
+                                >
+                                  {isSlashingOut ? '$0.00 left' : `${progressPct}% elapsed`}
+                                </span>
+                              </div>
+                              <div
+                                className={`h-2 w-full rounded-full overflow-hidden ${
+                                  isSlashingOut ? 'bg-[#FEE2E2]' : 'bg-[#F7ECE6]'
                                 }`}
                               >
-                                {sharedStakeId === stake.id ? (
-                                  <>
-                                    <Check className="w-3.5 h-3.5" />
-                                    <span>Copied</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Share2 className="w-3.5 h-3.5 text-[#F16A2E]" />
-                                    <span>Share</span>
-                                  </>
-                                )}
-                              </button>
-                              {onSlashPersonalStake && (
-                                <button
-                                  type="button"
-                                  disabled={slashingStakeId === stake.id}
-                                  onClick={() => setPendingForfeitStake(stake)}
-                                  className="min-h-[40px] px-3 py-1.5 rounded-full border border-[#F3DDD5] hover:border-[#DC2626] text-[#877F7A] hover:text-[#DC2626] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                                >
-                                  {slashingStakeId === stake.id ? 'Slashing...' : 'Forfeit'}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => onTriggerTestAlarm(stake)}
-                                className="min-h-[40px] px-4 py-1.5 rounded-full bg-[#FFF2EA] hover:bg-[#F16A2E] text-[#F16A2E] hover:text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-                              >
-                                Test Alarm
-                              </button>
+                                <div
+                                  className={`h-full rounded-full ${
+                                    isSlashingOut
+                                      ? 'w-full bg-gradient-to-r from-[#EF4444] to-[#B91C1C] actake-bar-drain'
+                                      : 'bg-gradient-to-r from-[#F16A2E] to-[#FF9B6B]'
+                                  }`}
+                                  style={isSlashingOut ? undefined : { width: `${progressPct}%` }}
+                                />
+                              </div>
                             </div>
+
+                            {isSlashingOut ? (
+                              <div className="relative overflow-hidden rounded-2xl bg-[#FEE2E2]/80 border border-[#FECACA] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[#991B1B] font-semibold">
+                                <span
+                                  aria-hidden="true"
+                                  className="actake-transfer-sweep pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/45 to-transparent"
+                                />
+                                <span className="relative inline-flex items-center gap-1.5 truncate">
+                                  <ArrowUpRight className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                                  <span className="truncate">
+                                    Funds routed away from your account → {shortTreasury}
+                                  </span>
+                                </span>
+                                <span className="relative font-mono text-[11px] font-bold text-[#DC2626] shrink-0 tabular-nums">
+                                  -${stake.amount.toFixed(2)} {stake.token}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F6EFEA]">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <span className="inline-flex items-center gap-1.5 text-xs text-[#6B6663] truncate">
+                                    <Volume2 className="w-3.5 h-3.5 text-[#F16A2E] shrink-0" />
+                                    <span className="truncate">Unlocks {fmt.full}</span>
+                                  </span>
+                                  {stake.paidVia === 'pollar' && (
+                                    <span className="text-[11px] font-bold text-[#F16A2E] whitespace-nowrap shrink-0">
+                                      Pollar
+                                    </span>
+                                  )}
+                                  {stake.explorerUrl && (
+                                    <a
+                                      href={stake.explorerUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] hover:underline whitespace-nowrap shrink-0"
+                                    >
+                                      <span>Devnet Tx</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  {syncedPoolId && onOpenSquadLobby && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenSquadLobby(syncedPoolId)}
+                                      className="min-h-[38px] px-3 py-1.5 rounded-full border border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] hover:text-[#F16A2E] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                                    >
+                                      Lobby
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleShareStake(stake)}
+                                    aria-label={`Share ${stake.categoryName} stake link`}
+                                    title={buildSquadBlinkUrl({
+                                      poolId: stake.id,
+                                      squadName:
+                                        stake.poolName || stake.squadName || stake.categoryName,
+                                      amount: stake.amount,
+                                      token: stake.token,
+                                      alarmTime: fmt.full,
+                                      escrowPda: stake.escrowPda,
+                                    })}
+                                    className={`min-h-[38px] px-3 py-1.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                                      sharedStakeId === stake.id
+                                        ? 'bg-[#ECFDF5] border-[#BBF7D0] text-[#16A34A]'
+                                        : 'bg-white border-[#EFE2D9] hover:border-[#F16A2E] text-[#111114] hover:text-[#F16A2E]'
+                                    }`}
+                                  >
+                                    {sharedStakeId === stake.id ? (
+                                      <>
+                                        <Check className="w-3.5 h-3.5" />
+                                        <span>Copied</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Share2 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                                        <span>Share</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  {onSlashPersonalStake && (
+                                    <button
+                                      type="button"
+                                      disabled={slashingStakeId === stake.id}
+                                      onClick={() => setPendingForfeitStake(stake)}
+                                      className="min-h-[38px] px-3 py-1.5 rounded-full border border-[#F3DDD5] hover:border-[#DC2626] text-[#877F7A] hover:text-[#DC2626] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                                    >
+                                      {slashingStakeId === stake.id ? 'Slashing...' : 'Forfeit'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => onTriggerTestAlarm(stake)}
+                                    className="min-h-[38px] px-3.5 py-1.5 rounded-full bg-[#FFF2EA] hover:bg-[#F16A2E] text-[#F16A2E] hover:text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                                  >
+                                    Test Alarm
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+
+              {/* X-Axis Interactive Pagination Dots */}
+              {displayedDeadlines.length > 1 && (
+                <div className="flex items-center justify-center gap-1.5 pt-2">
+                  {displayedDeadlines.map((entry, idx) => {
+                    const isActive = idx === railScrollState.activeIndex;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        aria-label={`Jump to deadline #${idx + 1}`}
+                        onClick={() => scrollDeadlineRailToIndex(idx)}
+                        className={`h-2 rounded-full transition-all ${
+                          isActive
+                            ? 'w-6 bg-[#F16A2E]'
+                            : 'w-2 bg-[#E6D6CC] hover:bg-[#C9B3A5]'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1599,7 +2364,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           />
         </div>
 
-        {/* Right Column: Native Escrow Protection Card (Replaces 3D Vault) + Live Community Pulse */}
+        {/* Right Column: Native Escrow Protection Card & GeoDrops Spotlight */}
         <div className="lg:col-span-5 space-y-5">
           {/* Escrow Protection & Pot Breakdown Card */}
           <div className="actake-card p-5 space-y-4">
@@ -1692,11 +2457,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onOpenSquadLobby('squad-7am-club')}
+                onClick={onOpenStats}
                 className="min-h-[44px] px-4 py-2 rounded-full bg-[#FFF4EE] hover:bg-[#FFE5D6] text-[#111114] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
               >
-                <Users className="w-3.5 h-3.5 text-[#F16A2E]" />
-                <span>Open Lobby</span>
+                <BarChart3 className="w-3.5 h-3.5 text-[#F16A2E]" />
+                <span>View Stats</span>
               </button>
             </div>
           </div>
@@ -1740,95 +2505,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <Compass className="w-4 h-4" />
                   <span>Explore GeoDrops Map</span>
                 </button>
-              </div>
-            </div>
-          )}
-
-          {/* Live Community Pulse with Skeleton, Error Retry, and Empty State */}
-          {globalActivityLoading && !globalActivity ? (
-            <ActivityPulseSkeleton />
-          ) : globalActivityError && !globalActivity ? (
-            <ErrorStateCard
-              title="Live Community Pulse Unavailable"
-              message={globalActivityError}
-              onRetry={onRetryGlobalActivity}
-              retryLabel="Retry Feed"
-            />
-          ) : !globalActivity || globalActivity.recentCheckins.length === 0 ? (
-            <EmptyState
-              icon={<Users className="w-5 h-5" />}
-              title="No Recent Check-Ins Yet"
-              description="Verified community proofs appear here in real time as members beat their daily alarms."
-              ctaLabel="Inspect Community Lobby"
-              onCta={() => onOpenSquadLobby('squad-7am-club')}
-            />
-          ) : (
-            <div className="actake-card p-5 space-y-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="font-display text-base font-extrabold text-[#111114]">
-                    Live Community Pulse
-                  </h3>
-                  <p className="text-xs text-[#6B6663] tabular-nums">
-                    ${globalActivity.totalUsdcStaked.toFixed(0)} USDC &amp;{' '}
-                    {globalActivity.totalSkrStaked.toFixed(0)} SKR active
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  {onRetryGlobalActivity && (
-                    <button
-                      type="button"
-                      onClick={onRetryGlobalActivity}
-                      aria-label="Refresh live community pulse"
-                      className="w-9 h-9 rounded-full bg-[#FFF4EE] hover:bg-[#FFE5D6] flex items-center justify-center text-[#F16A2E] transition-colors"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${globalActivityLoading ? 'animate-spin' : ''}`}
-                      />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onOpenSquadLobby('squad-7am-club')}
-                    className="min-h-[36px] px-3 rounded-full text-xs font-bold text-[#F16A2E] hover:bg-[#FFF0E6] whitespace-nowrap transition-colors"
-                  >
-                    Inspect Lobby
-                  </button>
-                </div>
-              </div>
-
-              <div className="divide-y divide-[#F6EFEA]">
-                {globalActivity.recentCheckins.slice(0, 3).map((item) => (
-                  <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div
-                        className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
-                          item.status === 'verified'
-                            ? 'bg-[#111114] text-white'
-                            : 'bg-[#FEE2E2] text-[#991B1B]'
-                        }`}
-                      >
-                        {item.initials}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-[#111114] truncate">
-                          {item.memberName} ·{' '}
-                          <span className="font-medium text-[#6B6663]">{item.targetPrompt}</span>
-                        </div>
-                        <div className="text-[11px] text-[#8E8782] truncate">
-                          {item.poolTitle || 'Actake Pool'}
-                        </div>
-                      </div>
-                    </div>
-                    {item.status === 'verified' ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
-                    ) : (
-                      <span className="text-[11px] font-semibold text-[#DC2626] shrink-0">
-                        Slashed
-                      </span>
-                    )}
-                  </div>
-                ))}
               </div>
             </div>
           )}

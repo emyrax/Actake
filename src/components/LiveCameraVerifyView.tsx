@@ -6,8 +6,6 @@ import {
   Check,
   RefreshCw,
   ShieldAlert,
-  Volume2,
-  VolumeX,
 } from 'lucide-react';
 import { RandomizedTargetPrompt, StakeCommitment, VerificationResult } from '../types/actake';
 import { BrandMark } from './BrandMark';
@@ -17,6 +15,7 @@ import {
   sanitizeApiErrorMessage,
   sanitizeDisplayText,
 } from '../utils/safeFetchJson';
+import { triggerHaptic } from '../utils/haptics';
 
 interface LiveCameraVerifyViewProps {
   stake: StakeCommitment;
@@ -24,8 +23,6 @@ interface LiveCameraVerifyViewProps {
   walletPublicKey: string;
   poolId?: string;
   strictMode: boolean;
-  muted: boolean;
-  onToggleMute: () => void;
   onExit: () => void;
   onVerified: (result: VerificationResult, durationMs: number) => Promise<void>;
 }
@@ -36,8 +33,6 @@ export const LiveCameraVerifyView: React.FC<LiveCameraVerifyViewProps> = ({
   walletPublicKey,
   poolId,
   strictMode,
-  muted,
-  onToggleMute,
   onExit,
   onVerified,
 }) => {
@@ -291,6 +286,7 @@ export const LiveCameraVerifyView: React.FC<LiveCameraVerifyViewProps> = ({
       setVerifyFeedback(result);
 
       if (result.verified) {
+        triggerHaptic('verify_success');
         setSigningEscrow(true);
         const durationMs = Math.max(120, Math.round(performance.now() - t0));
         stopCamera();
@@ -304,6 +300,8 @@ export const LiveCameraVerifyView: React.FC<LiveCameraVerifyViewProps> = ({
             )
           );
         }
+      } else {
+        triggerHaptic('verify_retry');
       }
     } catch (err) {
       setVerifyError(
@@ -349,14 +347,6 @@ export const LiveCameraVerifyView: React.FC<LiveCameraVerifyViewProps> = ({
           <span className="text-[#EC6B3F] tabular-nums">
             ${stake.amount.toFixed(2)} {stake.token} AT RISK
           </span>
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'Unmute alarm' : 'Mute alarm'}
-            className="min-h-[40px] min-w-[40px] rounded-full bg-white border border-[#EAE4DC] flex items-center justify-center"
-          >
-            {muted ? <VolumeX className="w-4 h-4 text-[#5E6873]" /> : <Volume2 className="w-4 h-4 text-[#EC6B3F]" />}
-          </button>
         </div>
       </header>
 
